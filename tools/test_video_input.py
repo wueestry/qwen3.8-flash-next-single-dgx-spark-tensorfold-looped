@@ -43,11 +43,10 @@ def one(text: str, pattern: str) -> str:
 # ---- the patches stay one numbered series, with the video one in it ---------------------------
 
 numbers = sorted(int(p.name[:4]) for p in (ROOT / "patches").glob("[0-9][0-9][0-9][0-9]-*.patch"))
-# a retired patch (0001 and 0012 since v1.4.0) leaves its number unused: gaps are fine, repeats and a missing video patch are not
+# a retired patch (0001 and 0012 since v1.4.0, 0005 since v1.4.2: upstream carries video on Flash Next) leaves its number unused: gaps are fine, repeats are not
 check(
-    "patches/ is one numbered series that includes the video patch",
+    "patches/ is one numbered series",
     ([] if numbers and len(set(numbers)) == len(numbers) else [f"patch numbers repeat or are absent: {numbers}"])
-    + ([] if list((ROOT / "patches").glob("0005-*video*.patch")) else ["no 0005 video patch in patches/"]),
 )
 
 # ---- the pin, and the fact that the image hash covers it -------------------------------------

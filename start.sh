@@ -42,8 +42,8 @@ for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }
 for v in THINKING DRAFTS VISION VISION_URLS PDF VIDEO; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
 [[ "$PDF" != 1 || "$VISION" == 1 ]] || die "PDF=1 renders pages through the vision path: start it with VISION=1 (the default)"
 [[ "$VIDEO" != 1 || "$VISION" == 1 ]] || die "VIDEO=1 decodes through the vision path: start it with VISION=1 (the default)"
-[[ "$CHECKPOINT" != int4 ]] || die "CHECKPOINT=int4 is not served by this build: TensorFold 1.4.0's Flash Next CUDA engine has no INT4 path (use CHECKPOINT=nvfp4, the default; issue #98)"
-(( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.4.0's Flash Next engine has no YaRN extension"
+[[ "$CHECKPOINT" != int4 ]] || die "CHECKPOINT=int4 is not served by this build: TensorFold 1.4.2's Flash Next CUDA engine has no INT4 path (use CHECKPOINT=nvfp4, the default; issue #98)"
+(( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.4.2's Flash Next engine has no YaRN extension"
 if [[ "$LOOP" == 1 ]]; then
   [[ "$LOOP_PASSES" =~ ^[1-8]$ ]] || die "LOOP_PASSES is 1 to 8 (the adapter was trained for 4, its card recommends 2), not $LOOP_PASSES"
   [[ "$KV_DTYPE" == bf16 ]] || die "LOOP=1 needs KV_DTYPE=bf16: TensorFold's loop adapter does not take this recipe's fp8 KV cache (patch 0003 refuses the pair)"

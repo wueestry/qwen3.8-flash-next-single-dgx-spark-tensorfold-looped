@@ -1,9 +1,19 @@
 # Changelog
 
-Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.2.7-93a2e93`, built by
-`scripts/prepare.sh` from TensorFold v1.2.7 (`93a2e93e`) plus `patches/` (0001 to 0013).
+Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:v1.4.2-4781e28`, built by
+`scripts/prepare.sh` from TensorFold v1.4.2 (`4781e283`) plus `patches/` (0002 to 0014, with 0001, 0005 and 0012 retired).
 
 ## Unreleased
+
+**2026-12-11: TensorFold v1.4.2, and the opt-in loop adapter (`LOOP=1`).**
+The pin moves from v1.2.7 to v1.4.2 (`4781e283`). The patches were rebased one release at a time: `0001` (vision FP4 tower) was retired at v1.3.4,
+`0012` (async PLE hints) at v1.4.0 (upstream's `TF_FLASHNEXT_WARM_ASYNC`), `0005` (video) at v1.4.1 (upstream #6590). v1.4.1 made the Flash Next engine
+shape-generic (`NS(S)` namespaces over `cuda_shape.zig`), which `0014` ports our files to. `0003` refuses `--kv-cache fp8` with `--loop-passes >= 2`
+(`Fp8KvWithLoopAdapter`) and keeps fp8 states off the disk tier, because v1.4.0's default `--learn-conversations` probe rejected them (`ProbeUnmarked`).
+`LOOP=1 ./start.sh` serves `alesha-pro/Looped-Qwen3.8-Flash-Next` (revision and SHA-256 pinned, downloaded by `scripts/prepare.sh`) with `LOOP_PASSES`
+passes (default 2); it defaults to bf16 KV, a 65,536-token window and 2 requests. Measured on a Spark at 2 passes: prefill about 3x slower
+(806 / 844 tok/s at 4k / 16k), decode 42 to 59 tok/s on one stream. v1.4.0 with the stock settings against the v1.2.7 build: decode +8%, prefill +8 to +10%,
+identical greedy reply hashes. See the README's "Loop adapter" and "On the v1.4.2 build".
 
 **2026-11-30: patch 0013: opt-in bf16 MoE slots (`TF_FLASHNEXT_MOE_B16=1`, default off).**
 The prompt passes' MoE down kernels write every expert's fp32 output row (315 MB a 3,072-row layer) and the hyper-connection

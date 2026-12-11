@@ -1,16 +1,16 @@
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
-index 437d6bf98..47782349c 100644
+index d94e8c131..2b7e3e60e 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
 +++ b/zig/kernels/cuda/flashnext_attn.cu
-@@ -780,11 +780,19 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
+@@ -781,11 +781,19 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* PO,
  
  #include "flashnext_attn_raw.cuh"
  #include "flashnext_qsa_tile.cuh"
 +#include "flashnext_qsa_tc.cuh"
  
  // The indexer scores 8 rows a block, every head, the sums in fn_qsa_scores' order (its bits).
- template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16* __restrict__, const __nv_bfloat16* __restrict__,
-     const int* __restrict__, float* __restrict__, int, int, int, int);
+ template __global__ void qsa_tile::scores<8, 4>(const __nv_bfloat16*, const __nv_bfloat16*,
+     const int*, float*, int, int, int, int);
  
 +// qsa_tc::scores through a plain symbol (TF_FLASHNEXT_QSA_TC).
 +extern "C" __global__ void __launch_bounds__(256)
@@ -21,7 +21,7 @@ index 437d6bf98..47782349c 100644
 +
  // qsa_tile::scores<8, 4> through a stream's page table: POOLED is its arena's slot in page 0, the same sums.
  extern "C" __global__ void __launch_bounds__(256)
-     fn_qsa_scores_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+     fn_qsa_scores_paged(const __nv_bfloat16* IQ, const __nv_bfloat16* POOLED,
 diff --git a/zig/kernels/cuda/flashnext_qsa_tc.cuh b/zig/kernels/cuda/flashnext_qsa_tc.cuh
 new file mode 100644
 index 000000000..76fd6320d
@@ -110,63 +110,63 @@ index 000000000..76fd6320d
 +}
 +}  // namespace qsa_tc
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index 3ad8937d0..13fe4ee5d 100644
+index ae436ad97..1dbf6762f 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -139,6 +139,7 @@ pub fn policyOf(c: anytype) [13]u64 {
-     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
-     grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
+@@ -145,6 +145,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (e.head_q.affine8 != null) grids.update("affine8-g32");
+             grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
      if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
 +    if (@import("cuda_prompt_knobs.zig").qsaTc()) grids.update("qsa_tc"); // TF_FLASHNEXT_QSA_TC; off leaves the key as it was
-     return .{
-         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
-         e.chunk,
+             return .{
+                 // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
+                 e.chunk,
 diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
-index 9941f87ab..a13efb3c6 100644
+index 8623831ef..78f13e474 100644
 --- a/zig/src/families/flashnext/cuda_glue.zig
 +++ b/zig/src/families/flashnext/cuda_glue.zig
-@@ -67,6 +67,7 @@ const Fns = struct {
-     pool: cuda.Function,
-     scores: cuda.Function,
-     scores_tile: cuda.Function,
-+    scores_tc: cuda.Function,
-     chunks: cuda.Function,
-     chunks_ahead: cuda.Function,
-     chunks_one: cuda.Function,
-@@ -122,6 +123,8 @@ pub const Glue = struct {
-     /// Prompt attention over fp8 caches stages the codes raw (fn_attn_fused_kv8_raw, the same bits);
-     /// TF_FLASHNEXT_ATTN_RAW=0 keeps fn_attn_fused_kv8 (an A/B switch, read once at load).
-     raw_kv8: bool = true,
-+    /// TF_FLASHNEXT_QSA_TC=1: prompt passes score the indexer on bf16 tensor cores (opt-in, changes the top-512 near-ties).
-+    qsa_tc: bool = false,
-     hc: cuda.Module,
-     attn: cuda.Module,
-     emb: cuda.embed_rows.EmbedRows,
-@@ -134,6 +137,7 @@ pub const Glue = struct {
-         var g: Glue = undefined;
-         g.mixed = mixedFromEnv();
-         g.raw_kv8 = if (std.c.getenv("TF_FLASHNEXT_ATTN_RAW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-+        g.qsa_tc = @import("cuda_prompt_knobs.zig").qsaTc();
-         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
-         errdefer g.hc.unload();
-         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
-@@ -174,6 +178,7 @@ pub const Glue = struct {
-             .pool = try g.attn.function("fn_qsa_pool"),
-             .scores = try g.attn.function("fn_qsa_scores"),
-             .scores_tile = try g.attn.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii"),
-+            .scores_tc = try g.attn.function("fn_qsa_scores_tc"),
-             .chunks = try g.attn.function("fn_attn_chunks"),
-             .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead"),
-             .chunks_one = try g.attn.function("fn_attn_chunks_one"),
-@@ -373,6 +378,8 @@ pub const Glue = struct {
-             // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
-             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
-             if (pg.pt != 0) a.add(pg);
-+            // TF_FLASHNEXT_QSA_TC: the bf16 tensor-core scores (not the same bits), 16 rows a CTA; pages keep the exact kernel
-+            if (g.qsa_tc and pg.pt == 0) return go(g.f.scores_tc, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 256, 0, &a);
-             const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
-             return go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
-         }
+@@ -71,6 +71,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             pool: cuda.Function,
+             scores: cuda.Function,
+             scores_tile: cuda.Function,
++            scores_tc: cuda.Function,
+             chunks: cuda.Function,
+             chunks_ahead: cuda.Function,
+             chunks_one: cuda.Function,
+@@ -127,6 +128,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             /// Prompt attention over fp8 caches stages the codes raw (fn_attn_fused_kv8_raw, the same bits);
+             /// TF_FLASHNEXT_ATTN_RAW=0 keeps fn_attn_fused_kv8 (an A/B switch, read once at load).
+             raw_kv8: bool = true,
++            /// TF_FLASHNEXT_QSA_TC=1: prompt passes score the indexer on bf16 tensor cores (opt-in, changes the top-512 near-ties).
++            qsa_tc: bool = false,
+             hc: cuda.Module,
+             attn: cuda.Module,
+             emb: cuda.embed_rows.EmbedRows,
+@@ -141,6 +144,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 g.pdl = try @import("cuda_pdl.zig").read(d);
+                 g.hc = try cuda.Module.load(d, if (flashnext_geom.isQwen4Moe(S)) cuda.kernels.flashnext_hc_qwen4 else cuda.kernels.flashnext_hc);
+                 g.raw_kv8 = if (std.c.getenv("TF_FLASHNEXT_ATTN_RAW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
++                g.qsa_tc = @import("cuda_prompt_knobs.zig").qsaTc();
+                 errdefer g.hc.unload();
+                 g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
+                 errdefer g.attn.unload();
+@@ -181,6 +185,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     .pool = try g.attn.function("fn_qsa_pool"),
+                     .scores = try g.attn.function("fn_qsa_scores"),
+                     .scores_tile = try g.attn.function("_ZN8qsa_tile6scoresILi8ELi4EEEvPK13__nv_bfloat16S3_PKiPfiiii"),
++                    .scores_tc = try g.attn.function("fn_qsa_scores_tc"),
+                     .chunks = try g.attn.function("fn_attn_chunks"),
+                     .chunks_ahead = try g.attn.function("fn_attn_chunks_ahead"),
+                     .chunks_one = try g.attn.function("fn_attn_chunks_one"),
+@@ -380,6 +385,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     // 8 rows and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
+                     ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+                     if (pg.pt != 0) a.add(pg);
++                    // TF_FLASHNEXT_QSA_TC: the bf16 tensor-core scores (not the same bits), 16 rows a CTA; pages keep the exact kernel
++                    if (g.qsa_tc and pg.pt == 0) return go(g.f.scores_tc, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 256, 0, &a);
+                     const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
+                     return g.go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
+                 }
 diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
 index 20ab75b9b..353e328a4 100644
 --- a/zig/src/families/flashnext/cuda_prompt_knobs.zig

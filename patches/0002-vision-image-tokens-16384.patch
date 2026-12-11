@@ -1,21 +1,22 @@
 diff --git a/zig/src/vision/qwen_cuda_media.zig b/zig/src/vision/qwen_cuda_media.zig
-index f14722257..109e9588a 100644
+index 612aa3949..3e1280390 100644
 --- a/zig/src/vision/qwen_cuda_media.zig
 +++ b/zig/src/vision/qwen_cuda_media.zig
-@@ -3,9 +3,11 @@ const std = @import("std");
+@@ -3,10 +3,12 @@ const std = @import("std");
  const cuda = @import("cuda");
  const lanes = @import("lanes");
  const vision = @import("qwen_cuda.zig");
 +/// The image rows one request holds in all (each image keeps one tower call's 4,096 at most).
 +pub const max_image_tokens = 16384;
- pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
+ /// A request's images, and its videos when the family reads them (0 videos: images only).
+ pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
  pub fn checkLimits(l: Limits) !void {
 -    if (l.image_tokens == 0 or l.image_tokens > 4096 or l.max_images == 0 or l.max_images > 64)
 +    if (l.image_tokens == 0 or l.image_tokens > max_image_tokens or l.max_images == 0 or l.max_images > 64)
          return error.BadImageLimits;
- }
- pub const Run = extern struct {
-@@ -201,5 +203,17 @@ test "an image plan bounds its grids, counts and limits, and lays out interleave
+     if (l.video_tokens > 262144 or l.max_videos > 16 or l.max_frames > @import("core").qwen_vl.video.max_frames)
+         return error.BadImageLimits;
+@@ -225,7 +227,19 @@ test "an image plan bounds its grids, counts and limits, and lays out interleave
      try std.testing.expectError(error.BadImagePlaceholders, Plan.init(a, 5, &.{.{ .at = 2, .gh = 4, .gw = 4 }}, .{}));
      try std.testing.expectError(error.BadImageCount, Plan.init(a, 20, &.{ .{ .at = 2, .gh = 2, .gw = 2 }, .{ .at = 8, .gh = 2, .gw = 2 } }, .{ .max_images = 1 }));
      try std.testing.expectError(error.BadImageLimits, checkLimits(.{ .max_images = 65 }));
@@ -34,3 +35,5 @@ index f14722257..109e9588a 100644
 +    try std.testing.expectError(error.BadImageGrid, Plan.init(a, 14000, &runs, .{ .max_images = 4 }));
 +    try std.testing.expectError(error.BadImageGrid, Plan.init(a, 14000, &.{.{ .at = 2, .gh = 130, .gw = 128 }}, .{ .image_tokens = max_image_tokens }));
  }
+ 
+ test "placeholders take video pairs beside images within each kind's limits, and refuse videos when they are off" {

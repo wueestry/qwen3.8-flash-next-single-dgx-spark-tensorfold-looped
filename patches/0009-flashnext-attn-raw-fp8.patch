@@ -1,8 +1,8 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index ab1592b55..048361529 100644
+index f8d7270c1..6391aebf8 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -71,6 +71,14 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
+@@ -79,10 +79,17 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
  it is W4A4 arithmetic: replies differ from the W4A16 ones. On a GB10 it cuts the 16k prompt's routed gate-up from
  about 1.17 s to 0.6 s; decode gets slightly slower. Opt-in only.
  
@@ -14,27 +14,31 @@ index ab1592b55..048361529 100644
 +(the same bits as the half/fp32 path on every code pair and scale). On a GB10, the fused prompt attention drops by about
 +a quarter (16k prompt: 0.58 s to about 0.43 s).
 +
- `tf-cuda-test nvfp4-fact` compares both prompt forms with the decode bytes on skewed routes, row and column tails,
- odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
- rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
+ `tf-cuda-test nvfp4-fact` compares decode, FACT64, K32 and FACT128 on skewed routes, row and column tails,
+ odd K32 groups, shared-expert skips, an empty routed expert and chunks of 2048, 3072 and 8192 rows. The CUDA
+ kernel contract adds FACT128 byte, rounding-order and non-finite gates. Compiler resource slots remain pending. `TF_FLASHNEXT_PROMPT_FP4_TC` adds its own FP4 tiles to the same check.
+-
+ Before enabling it for serving, run the full contract and compare main/candidate prompt-cut, resumed/fresh,
+ drafted/plain and concurrent/solo tokens at the same checkpoint. Measure cold 4k, 16k and 128k prefill with cache
+ disabled, alternating with the flag off. Host checks and compile-only checks do not establish GPU exactness or speed.
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
-index 380d51c42..953a53537 100644
+index 51a275519..da6c4e845 100644
 --- a/zig/build/cuda_kernels.zig
 +++ b/zig/build/cuda_kernels.zig
-@@ -83,7 +83,7 @@ pub const kernels = [_]Kernel{
-     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
-     .{ .name = "route_rows", .flags = glue }, // ours: router logits and softmax top-k rows (cuda/route_rows.zig)
-     .{ .name = "flashnext_hc", .flags = glue }, // ours: Flash Next's hyper-connection and n-gram glue
--    .{ .name = "flashnext_attn", .flags = glue }, // ours: Flash Next's attention glue and its indexer's pooling and scores
-+    .{ .name = "flashnext_attn", .flags = glue, .arch_specific = true }, // ours: Flash Next's attention glue and its indexer's pooling and scores (sm_121a: the fp8 caches' one-instruction pair decode)
-     .{ .name = "experts3", .flags = &.{"-O3"} }, // ours: 3-bit experts on experts.cu's steps, nibble words from planes
-     .{ .name = "experts3_prefill", .flags = &.{"-O3"} },
-     .{ .name = "moe", .flags = &.{"-O3"} }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert
+@@ -87,7 +87,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "route_rows", .flags = glue, .min_sm = 80 }, // ours: router logits and softmax top-k rows (cuda/route_rows.zig)
+     .{ .name = "flashnext_hc", .flags = glue, .min_sm = 80 }, // ours: Flash Next's hyper-connection and n-gram glue
+     .{ .name = "flashnext_hc_qwen4", .flags = &.{ "-O3", "--fmad=false", "--ftz=false", "--prec-div=true", "--prec-sqrt=true", "-DFLASHNEXT_DIMS=2048" }, .src = "flashnext_hc", .min_sm = 80 }, // the same glue at 2048 columns (8 slices)
+-    .{ .name = "flashnext_attn", .flags = glue, .min_sm = 80 }, // ours: Flash Next's attention glue and its indexer's pooling and scores
++    .{ .name = "flashnext_attn", .flags = glue, .min_sm = 80, .arch_specific = true }, // ours: Flash Next's attention glue and its indexer's pooling and scores (sm_121a: the fp8 caches' one-instruction pair decode)
+     .{ .name = "experts3", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: 3-bit experts on experts.cu's steps, nibble words from planes
+     .{ .name = "experts3_prefill", .flags = &.{"-O3"}, .min_sm = 80 },
+     .{ .name = "moe", .flags = &.{"-O3"}, .min_sm = 80 }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
-index 0a2af2e9f..437d6bf98 100644
+index bb0cbd47d..d94e8c131 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
 +++ b/zig/kernels/cuda/flashnext_attn.cu
-@@ -33,6 +33,27 @@ __device__ __forceinline__ float rope(float xn, float xpn, int d, int half, int
+@@ -34,6 +34,27 @@ __device__ __forceinline__ float rope(float xn, float xpn, int d, int half, int
      return d < half ? __fsub_rn(__fmul_rn(xn, c), __fmul_rn(xpn, s)) : __fadd_rn(__fmul_rn(xpn, s), __fmul_rn(xn, c));
  }
  
@@ -62,7 +66,7 @@ index 0a2af2e9f..437d6bf98 100644
  using qmm_frag::ldmatrix4t;
  
  __device__ __forceinline__ int partner(int d, int half) {
-@@ -83,8 +104,26 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
+@@ -84,8 +105,26 @@ __device__ __forceinline__ void kv8_store(unsigned char* __restrict__ KC, unsign
  }
  
  // Eight e4m3 codes (two words of a row) times s as eight bf16 (one 16-byte store): every product is a bf16 value, so the
@@ -90,7 +94,7 @@ index 0a2af2e9f..437d6bf98 100644
      const __nv_fp8x2_storage_t* p0 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w0);
      const __nv_fp8x2_storage_t* p1 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w1);
      uint4 r;
-@@ -96,6 +135,7 @@ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, float s) {
+@@ -97,6 +136,7 @@ __device__ __forceinline__ uint4 kv8_widen8(uint32_t w0, uint32_t w1, float s) {
          out[i] = *reinterpret_cast<const uint32_t*>(&b);
      }
      return r;
@@ -98,7 +102,7 @@ index 0a2af2e9f..437d6bf98 100644
  }
  
  }  // namespace fn_attn
-@@ -230,7 +270,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
+@@ -231,7 +271,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_gate(const __nv_bfloat
      const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
      const float o = bf(O[(static_cast<long long>(r) * NQ + h) * HD + d]);
      const float g = bf(P[static_cast<long long>(r) * PW + h * 2 * HD + HD + d]);
@@ -107,7 +111,7 @@ index 0a2af2e9f..437d6bf98 100644
      OUT[static_cast<long long>(r) * NQ * HD + h * HD + d] = __float2bfloat16_rn(out);
      const float sum = warp_sum(out);
      if ((d & 31) == 0) XS[static_cast<long long>(r) * (NQ * HD / 32) + h * (HD / 32) + d / 32] = sum;
-@@ -522,7 +562,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+@@ -523,7 +563,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const __nv_b
              const float tm = fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row]));
              const bool active = tm != -INFINITY;
              next_m[h] = active ? fmaxf(m[h], tm) : m[h];
@@ -116,7 +120,7 @@ index 0a2af2e9f..437d6bf98 100644
              rows[h] = 0.0f;
          }
  #pragma unroll
-@@ -530,7 +570,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+@@ -531,7 +571,7 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const __nv_b
  #pragma unroll
              for (int e = 0; e < 4; ++e) {
                  const int h = e >> 1;
@@ -125,7 +129,7 @@ index 0a2af2e9f..437d6bf98 100644
                  rows[h] = __fadd_rn(rows[h], p);
                  ps[g + 8 * h][warp * 8 * JT + jt * 8 + 2 * t + (e & 1)] = __float2bfloat16_rn(p);
              }
-@@ -571,8 +611,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* __restrict__ Q,
+@@ -572,8 +612,8 @@ __device__ __forceinline__ void attn_chunks(const __nv_bfloat16* Q, const __nv_b
          for (int h = 0; h < 2; ++h) {
              const bool active = l[h] > 0.0f;
              const float next = active ? fmaxf(mm[h], m[h]) : mm[h];
@@ -136,7 +140,7 @@ index 0a2af2e9f..437d6bf98 100644
  #pragma unroll
              for (int q = 0; q < 8; ++q)
  #pragma unroll
-@@ -720,8 +760,8 @@ __device__ __forceinline__ void fn_attn_merge_body(const float* __restrict__ PO,
+@@ -721,8 +761,8 @@ __device__ __forceinline__ void fn_attn_merge_body(const float* PO, const float*
              const float cm = PM[base], cl = PL[base], co = PO[base * HD + d];
              const bool active = cl > 0.0f;
              const float next = active ? fmaxf(m, cm) : m;
@@ -147,7 +151,7 @@ index 0a2af2e9f..437d6bf98 100644
              o = __fmaf_rn(co, b, __fmul_rn(o, a));
              l = __fmaf_rn(cl, b, __fmul_rn(l, a));
              m = next;
-@@ -738,6 +778,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* __r
+@@ -739,6 +779,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_attn_merge(const float* PO,
      fn_attn_merge_body(PO, PM, PL, POS0, OUT, NKR, SPR, H, HK, G, CH, NCH, QSA);
  }
  
@@ -440,68 +444,99 @@ index 000000000..e501038e3
 +    fn_attn_raw::fused_kv8(Q, KC, VC, POS0, reinterpret_cast<__nv_bfloat16*>(OUT), IDS, NKR, SPR, H, HK, G, CH, SCALE, IDW, QSA);
 +}
 diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
-index dac93936b..9941f87ab 100644
+index 395f06fb7..8623831ef 100644
 --- a/zig/src/families/flashnext/cuda_glue.zig
 +++ b/zig/src/families/flashnext/cuda_glue.zig
-@@ -16,6 +16,11 @@ fn chunkSmem(buffers: u32) u32 {
- fn oneSmem() u32 {
-     return (tile_heads + 32) * (tile_head_dim + 8) * 2 + tile_heads * (32 + 8) * 2;
- }
-+/// fn_attn_fused_kv8_raw's staged rows (flashnext_attn_raw.cuh smem_bytes): `group` query rows of bf16, a tile's key and value
-+/// codes, the keys' two scales, bf16 p; unpadded (swizzled), so four blocks fit a multiprocessor.
-+fn rawSmem(group: u32) u32 {
-+    return group * tile_head_dim * 2 + 32 * tile_head_dim * 2 + 32 * 8 + tile_heads * 32 * 2;
-+}
- /// Rows up to which attention reads the next tile ahead (fewer blocks, so latency, not occupancy, sets the time).
- pub const ahead_rows = 16;
+@@ -20,6 +20,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         fn oneSmem() u32 {
+             return (tile_heads + 32) * (tile_head_dim + 8) * 2 + tile_heads * (32 + 8) * 2;
+         }
++        /// fn_attn_fused_kv8_raw's staged rows (flashnext_attn_raw.cuh smem_bytes): `group` query rows of bf16, a tile's key and value
++        /// codes, the keys' two scales, bf16 p; unpadded (swizzled), so four blocks fit a multiprocessor.
++        fn rawSmem(group: u32) u32 {
++            return group * tile_head_dim * 2 + 32 * tile_head_dim * 2 + 32 * 8 + tile_heads * 32 * 2;
++        }
+         /// Rows up to which attention reads the next tile ahead.
+         pub const ahead_rows = 16;
  
-@@ -87,6 +92,7 @@ const Fns = struct {
-     prep_media_kv8: cuda.Function,
-     chunks_kv8: cuda.Function,
-     fused_kv8: cuda.Function,
-+    fused_kv8_raw: cuda.Function,
- };
- 
- /// The captured entry points our glue replaces, by Triton name (TF_FLASHNEXT_OWNED lists them).
-@@ -113,6 +119,9 @@ fn mixedFromEnv() u32 {
- pub const Glue = struct {
-     /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
-     mixed: u32 = 0,
-+    /// Prompt attention over fp8 caches stages the codes raw (fn_attn_fused_kv8_raw, the same bits);
-+    /// TF_FLASHNEXT_ATTN_RAW=0 keeps fn_attn_fused_kv8 (an A/B switch, read once at load).
-+    raw_kv8: bool = true,
-     hc: cuda.Module,
-     attn: cuda.Module,
-     emb: cuda.embed_rows.EmbedRows,
-@@ -124,6 +133,7 @@ pub const Glue = struct {
-         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
-         var g: Glue = undefined;
-         g.mixed = mixedFromEnv();
-+        g.raw_kv8 = if (std.c.getenv("TF_FLASHNEXT_ATTN_RAW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
-         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
-         errdefer g.hc.unload();
-         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
-@@ -186,6 +196,7 @@ pub const Glue = struct {
-             .prep_media_kv8 = try g.attn.function("fn_attn_prep_media_kv8"),
-             .chunks_kv8 = try g.attn.function("fn_attn_chunks_kv8"),
-             .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
-+            .fused_kv8_raw = try g.attn.function("fn_attn_fused_kv8_raw"),
+@@ -47,7 +52,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
+             dense_mix8: cuda.Function, // fn_hc_dense_mix's bits, a warp a 32-column group, eight a block
+             dense_mix: cuda.Function,
+-    up_mix_k32: cuda.Function, // qmmf's K32 up tile with fn_hc_dense_mix8 as its epilogue: the two launches' bits
++            up_mix_k32: cuda.Function, // qmmf's K32 up tile with fn_hc_dense_mix8 as its epilogue: the two launches' bits
+             shared_swiglu: cuda.Function,
+             shared_scatter: cuda.Function,
+             down: cuda.Function,
+@@ -91,6 +96,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             prep_media_kv8: cuda.Function,
+             chunks_kv8: cuda.Function,
+             fused_kv8: cuda.Function,
++            fused_kv8_raw: cuda.Function,
          };
-         try g.f.chunks.allowDynamicShared(chunkSmem(1));
-         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
-@@ -197,6 +208,7 @@ pub const Glue = struct {
-         try g.f.fused_paged.allowDynamicShared(oneSmem());
-         try g.f.chunks_kv8.allowDynamicShared(oneSmem());
-         try g.f.fused_kv8.allowDynamicShared(oneSmem());
-+        try g.f.fused_kv8_raw.allowDynamicShared(rawSmem(tile_heads));
-         return g;
-     }
  
-@@ -332,6 +344,7 @@ pub const Glue = struct {
-         ints(&a, &.{ h.q, kv, group, 512 });
-         a.add(@as(f32, 0.0625));
-         ints(&a, &.{ wt.index_idw, 1 });
-+        if (g.raw_kv8) return go(g.f.fused_kv8_raw, s, .{ rows, kv, 1 }, 128, rawSmem(@intCast(group)), &a);
-         try go(g.f.fused_kv8, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
-     }
+         /// The captured entry points our glue replaces, by Triton name (TF_FLASHNEXT_OWNED lists them).
+@@ -118,6 +124,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
+             mixed: u32 = 0,
+             pdl: bool = false,
++            /// Prompt attention over fp8 caches stages the codes raw (fn_attn_fused_kv8_raw, the same bits);
++            /// TF_FLASHNEXT_ATTN_RAW=0 keeps fn_attn_fused_kv8 (an A/B switch, read once at load).
++            raw_kv8: bool = true,
+             hc: cuda.Module,
+             attn: cuda.Module,
+             emb: cuda.embed_rows.EmbedRows,
+@@ -131,6 +140,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 g.mixed = mixedFromEnv();
+                 g.pdl = try @import("cuda_pdl.zig").read(d);
+                 g.hc = try cuda.Module.load(d, if (flashnext_geom.isQwen4Moe(S)) cuda.kernels.flashnext_hc_qwen4 else cuda.kernels.flashnext_hc);
++                g.raw_kv8 = if (std.c.getenv("TF_FLASHNEXT_ATTN_RAW")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+                 errdefer g.hc.unload();
+                 g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
+                 errdefer g.attn.unload();
+@@ -193,6 +203,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     .prep_media_kv8 = try g.attn.function("fn_attn_prep_media_kv8"),
+                     .chunks_kv8 = try g.attn.function("fn_attn_chunks_kv8"),
+                     .fused_kv8 = try g.attn.function("fn_attn_fused_kv8"),
++                    .fused_kv8_raw = try g.attn.function("fn_attn_fused_kv8_raw"),
+                 };
+                 try g.f.chunks.allowDynamicShared(chunkSmem(1));
+                 try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
+@@ -204,6 +215,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 try g.f.fused_paged.allowDynamicShared(oneSmem());
+                 try g.f.chunks_kv8.allowDynamicShared(oneSmem());
+                 try g.f.fused_kv8.allowDynamicShared(oneSmem());
++                try g.f.fused_kv8_raw.allowDynamicShared(rawSmem(tile_heads));
+                 return g;
+             }
  
+@@ -339,6 +351,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 ints(&a, &.{ h.q, kv, group, 512 });
+                 a.add(@as(f32, 0.0625));
+                 ints(&a, &.{ wt.index_idw, 1 });
++                if (g.raw_kv8) return go(g.f.fused_kv8_raw, s, .{ rows, kv, 1 }, 128, rawSmem(@intCast(group)), &a);
+                 try go(g.f.fused_kv8, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+             }
+ 
+@@ -445,9 +458,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 try cuda.launch.launch(g.f.dense_mix8, .{ .pdl = g.pdl, .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
+             }
+ 
+-    /// hcDenseMix over the up rows of `act` [rows, w.k] times `w` (BF16, [4 * 2560, w.k]) without storing them: the K32
+-    /// prompt tile's launch geometry, a block 128 rows by 32 dims of the four streams. Callers gate it (Lane.takesK32).
+-    pub fn hcUpMixK32(g: *const Glue, s: cuda.Stream, act: u64, w: cuda.qmmf.Weight, norm: u64, mixed: u64, sums: u64, rows: usize, ldx: usize) !void {
++            /// hcDenseMix over the up rows of `act` [rows, w.k] times `w` (BF16, [4 * 2560, w.k]) without storing them: the K32
++            /// prompt tile's launch geometry, a block 128 rows by 32 dims of the four streams. Callers gate it (Lane.takesK32).
++            pub fn hcUpMixK32(g: *const Glue, s: cuda.Stream, act: u64, w: cuda.qmmf.Weight, norm: u64, mixed: u64, sums: u64, rows: usize, ldx: usize) !void {
+         if (w.mode != .bf16 or w.n != 4 * 2560 or w.k % 64 != 0) return error.RowShape;
+         const rows_t = (rows + 127) / 128;
+         const band = @max(1, @min(rows_t, (12 << 20) / (128 * @as(usize, w.k) * 2)));
+@@ -457,7 +470,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         ptrs(&a, &.{ norm, mixed, sums });
+         ints(&a, &.{ rows, w.k, ldx, band });
+         try go(g.f.up_mix_k32, s, .{ rows_t * (2560 / 32), 1, 1 }, 256, cuda.qmmf.prompt_k32_shared, &a);
+-    }
++            }
+ 
+             pub fn sharedSwiGLU(g: *const Glue, s: cuda.Stream, gate: u64, up: u64, act: u64, rows: usize, width: usize) !void {
+                 var a: cuda.Args = .{};

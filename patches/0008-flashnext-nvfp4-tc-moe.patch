@@ -1,10 +1,10 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index 39121bf9e..ab1592b55 100644
+index 11601573c..f8d7270c1 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -63,6 +63,14 @@ tensorfold-native serve nvidia/Qwen3.8-Flash-Next-NVFP4 --tp 2 --rank 0 --master
+@@ -71,9 +71,18 @@ Setting it to `128` instead selects 128-pair WM=2 FACT items for every prompt pa
  The pipeline adapts MiaAI-Lab's MIT recipe patch0014 and retains the same packed weights, BF16 activations,
- 16-term dots, scale-FMA order and epilogue. This is an unqualified opt-in pending the GPU gates.
+ 16-term dots, scale-FMA order and epilogue. These are unqualified opt-ins pending the GPU gates.
  
 +`TF_FLASHNEXT_PROMPT_FP4_TC=1` (sm_120a / sm_121a) runs the routed experts' gate-up on the block-scaled FP4 mma
 +(`mxf4nvf4`, m16n8k64): each pass's rows are quantized to NVFP4 (an e4m3 scale per 16 inputs under a per-row power of
@@ -14,22 +14,27 @@ index 39121bf9e..ab1592b55 100644
 +it is W4A4 arithmetic: replies differ from the W4A16 ones. On a GB10 it cuts the 16k prompt's routed gate-up from
 +about 1.17 s to 0.6 s; decode gets slightly slower. Opt-in only.
 +
- `tf-cuda-test nvfp4-fact` compares both prompt forms with the decode bytes on skewed routes, row and column tails,
- odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
- rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
+ `tf-cuda-test nvfp4-fact` compares decode, FACT64, K32 and FACT128 on skewed routes, row and column tails,
+ odd K32 groups, shared-expert skips, an empty routed expert and chunks of 2048, 3072 and 8192 rows. The CUDA
+-kernel contract adds FACT128 byte, rounding-order and non-finite gates. Compiler resource slots remain pending.
++kernel contract adds FACT128 byte, rounding-order and non-finite gates. Compiler resource slots remain pending. `TF_FLASHNEXT_PROMPT_FP4_TC` adds its own FP4 tiles to the same check.
++
+ Before enabling it for serving, run the full contract and compare main/candidate prompt-cut, resumed/fresh,
+ drafted/plain and concurrent/solo tokens at the same checkpoint. Measure cold 4k, 16k and 128k prefill with cache
+ disabled, alternating with the flag off. Host checks and compile-only checks do not establish GPU exactness or speed.
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
-index f1b252d03..380d51c42 100644
+index dcb69b447..51a275519 100644
 --- a/zig/build/cuda_kernels.zig
 +++ b/zig/build/cuda_kernels.zig
-@@ -111,7 +111,7 @@ pub const kernels = [_]Kernel{
-     .{ .name = "fp8_experts", .flags = &.{"-O3"}, .native_fp = true }, // fp8/experts.cu device code, fp8_experts_v6
+@@ -117,7 +117,7 @@ pub const kernels = [_]Kernel{
+     .{ .name = "fp8_experts", .flags = &.{"-O3"}, .native_fp = true, .min_sm = 80 }, // fp8/experts.cu device code, fp8_experts_v6
      .{ .name = "exlr8", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 lane projections, the Metal kernels' order
      .{ .name = "exlr8_dense", .flags = &.{ "-O3", "--fmad=false" } }, // ours: EXLR8 dense matrices by row, the Metal order
 -    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80 },
 +    .{ .name = "nvfp4_experts_tile", .flags = &.{"-O3"}, .min_sm = 80, .arch_specific = true }, // sm_121a: the FP4 tiles' block-scaled mma
-     .{ .name = "experts_bf16", .flags = &.{"-O3"} }, // ours: grouped bf16 experts on the plan, mma fragment blocks
-     .{ .name = "experts_mxfp4", .flags = &.{"-O3"} }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
-     .{ .name = "nvfp4_experts", .flags = &.{"-O3"} }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
+     .{ .name = "experts_bf16", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: grouped bf16 experts on the plan, mma fragment blocks
+     .{ .name = "experts_mxfp4", .flags = &.{"-O3"}, .min_sm = 80 }, // ours: grouped MXFP4 experts as stored, experts_bf16's chain
+     .{ .name = "nvfp4_experts", .flags = &.{"-O3"}, .min_sm = 80 }, // nvfp4/experts.cu's device code, the NVFP4 expert kernels
 diff --git a/zig/kernels/cuda/nvfp4_experts_tile.cu b/zig/kernels/cuda/nvfp4_experts_tile.cu
 index 52b9913fa..014cb191b 100644
 --- a/zig/kernels/cuda/nvfp4_experts_tile.cu
@@ -521,127 +526,127 @@ index 6c4237a72..4e82a29d6 100644
      try t.expectEqual(calls + 1, Mock.calls);
  }
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index 19e71e304..81d4d87e7 100644
+index 3b9d9544d..4079d1d14 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -128,6 +128,7 @@ pub const Kernels = struct {
-         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
-         // the setting's words 0, 1 and 2 are Mode's off, up and both, in order
-         const tile_mode: cuda.experts_tile.Mode = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_FLASHNEXT_PROMPT_EXPERT_TILE", 0)));
-+        const fp4_mode = try cuda.experts_tile.fp4Mode(if (std.c.getenv("TF_FLASHNEXT_PROMPT_FP4_TC")) |v| std.mem.span(v) else null);
-         var k: Kernels = undefined;
-         k.forms = Forms.resolve();
-         k.tfq3 = null;
-@@ -158,7 +159,8 @@ pub const Kernels = struct {
-         errdefer k.nvfp4.unload();
-         k.fp8 = try cuda.experts.Fp8Experts.load(d, @intCast(sms));
-         errdefer k.fp8.unload();
--        if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
-+        if (fp4_mode != .off and (try d.currentCapability()) < 120) return error.PromptFp4NeedsSm120; // the block-scaled FP4 mma
-+        if (tile_mode != .off or fp4_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode, fp4_mode);
-         errdefer if (k.expert_tile) |*tile| tile.unload();
-         k.sum = try k.batch.function("fn_sum_slices");
-         k.moe_sum = try k.batch.function("fn_moe_sum");
+@@ -155,6 +155,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+                 // the setting's words 0, 1 and 2 are Mode's off, up and both, in order
+                 const tile_mode: cuda.experts_tile.Mode = @fromBackingInt(@intCast(try @import("sys").environment.read(u32, "TF_FLASHNEXT_PROMPT_EXPERT_TILE", 0)));
++                const fp4_mode = try cuda.experts_tile.fp4Mode(if (std.c.getenv("TF_FLASHNEXT_PROMPT_FP4_TC")) |v| std.mem.span(v) else null);
+                 var k: Kernels = undefined;
+                 k.forms = Forms.resolve();
+                 k.tfq3 = null;
+@@ -200,7 +201,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 errdefer k.fp8.unload();
+                 k.bf16 = if (flashnext_geom.isQwen4Moe(S)) try cuda.experts.Bf16Experts.load(d, @intCast(sms)) else null;
+                 errdefer if (k.bf16) |*b| b.unload();
+-                if (tile_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode);
++                if (fp4_mode != .off and (try d.currentCapability()) < 120) return error.PromptFp4NeedsSm120; // the block-scaled FP4 mma
++                if (tile_mode != .off or fp4_mode != .off) k.expert_tile = try cuda.experts_tile.Tile.load(d, @intCast(sms), tile_mode, fp4_mode);
+                 errdefer if (k.expert_tile) |*tile| tile.unload();
+                 k.sum = try k.batch.function("fn_sum_slices");
+                 k.moe_sum = try k.batch.function("fn_moe_sum");
 diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
-index acc1d84e8..d5df1d8d0 100644
+index e1e439b88..e7209f74d 100644
 --- a/zig/src/families/flashnext/cuda_batch_state.zig
 +++ b/zig/src/families/flashnext/cuda_batch_state.zig
-@@ -300,6 +300,10 @@ pub const Scratch = struct {
-     rank: u64 = 0,
-     hist: u64 = 0,
-     moe_act: u64 = 0,
-+    /// TF_FLASHNEXT_PROMPT_FP4_TC's NVFP4 rows (the gate/up's tokens or the down's pairs): codes, scales, row factors.
-+    fp4_codes: u64 = 0,
-+    fp4_scales: u64 = 0,
-+    fp4_rowfac: u64 = 0,
-     shared_gate: u64 = 0,
-     shared_up: u64 = 0,
-     shared_act: u64 = 0,
-@@ -379,6 +383,11 @@ pub const Scratch = struct {
-         return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
-     }
+@@ -304,6 +304,10 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             hist: u64 = 0,
+             moe_act: u64 = 0,
+             exl3_scratch: u64 = 0,
++            /// TF_FLASHNEXT_PROMPT_FP4_TC's NVFP4 rows (the gate/up's tokens or the down's pairs): codes, scales, row factors.
++            fp4_codes: u64 = 0,
++            fp4_scales: u64 = 0,
++            fp4_rowfac: u64 = 0,
+             shared_gate: u64 = 0,
+             shared_up: u64 = 0,
+             shared_act: u64 = 0,
+@@ -383,6 +387,11 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
+             }
  
 +    /// Inputs the FP4 rows scratch holds: the gate/up's tokens or the down's pairs, whichever is more.
 +    fn fp4Rows(cap: usize) usize {
 +        return @max(cap * dims, cap * slots * moe_w);
 +    }
 +
-     /// Bytes `alloc(cap)` takes on the device.
-     pub fn bytes(cap: usize, z: Sizes) usize {
-         const head_rows = z.head_rows;
-@@ -398,6 +407,7 @@ pub const Scratch = struct {
-         n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
-         n += cap * z.shared * 6 + cap * dims * 4;
-         n += pairs * moe_w * 2 + (pairs + z.slots) * dims * 4 + cap * dims * 2;
-+        if (cuda.experts_tile.fp4Env() != .off) n += fp4Rows(cap) / 2 + fp4Rows(cap) / 16 + @max(cap, pairs) * 4;
-         n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
-         n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
-         n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
-@@ -472,6 +482,12 @@ pub const Scratch = struct {
-         s.shared_act = try s.add(gpa, d, cap * z.shared * 2);
-         s.shared_out = try s.add(gpa, d, cap * dims * 4);
-         s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
-+        if (cuda.experts_tile.fp4Env() != .off) {
-+            const r4 = fp4Rows(cap);
-+            s.fp4_codes = try s.add(gpa, d, r4 / 2);
-+            s.fp4_scales = try s.add(gpa, d, r4 / 16);
-+            s.fp4_rowfac = try s.add(gpa, d, @max(cap, pairs) * 4);
-+        }
-         s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
-         s.branch = try s.add(gpa, d, cap * dims * 2);
-         s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
+             /// Bytes `alloc(cap)` takes on the device.
+             pub fn bytes(cap: usize, z: Sizes) usize {
+                 const head_rows = z.head_rows;
+@@ -402,6 +411,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 n += cap * (experts_n + 1) * 4 + pairs * 4 * 2 + pairs * 4 + items * 3 * 4 + 8 + pairs * 4 + nblk * (experts_n + 1) * 4 + pairs * 4;
+                 n += cap * z.shared * 6 + cap * dims * 4;
+                 n += sizes.moeActBytes(cap, z.slots) + (if (z.exl3) sizes.exl3Bytes(cap, z.slots) else 0) + (pairs + z.slots) * dims * 4 + cap * dims * 2;
++                if (cuda.experts_tile.fp4Env() != .off) n += fp4Rows(cap) / 2 + fp4Rows(cap) / 16 + @max(cap, pairs) * 4;
+                 n += cap * dims * 2 + cap * (dims / 32) * 4 + cap * wide * 2 + cap * dims * 2 + 4 * cap * dims * 4;
+                 n += cap * wide * 2 * 2 + cap * streams * 4 + vocab * 2 + head_rows * vocab + half * 4 + 4096;
+                 n += (cap + 1) * dims * 4 + cap * pocket_stride * 4;
+@@ -477,6 +487,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 s.shared_out = try s.add(gpa, d, cap * dims * 4);
+                 s.moe_act = try s.add(gpa, d, sizes.moeActBytes(cap, z.slots));
+                 if (z.exl3) s.exl3_scratch = try s.add(gpa, d, sizes.exl3Bytes(cap, z.slots));
++                if (cuda.experts_tile.fp4Env() != .off) {
++                    const r4 = fp4Rows(cap);
++                    s.fp4_codes = try s.add(gpa, d, r4 / 2);
++                    s.fp4_scales = try s.add(gpa, d, r4 / 16);
++                    s.fp4_rowfac = try s.add(gpa, d, @max(cap, pairs) * 4);
++                }
+                 s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
+                 s.branch = try s.add(gpa, d, cap * dims * 2);
+                 s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index fe3208c60..3ad8937d0 100644
+index ef278dd71..ae436ad97 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -135,6 +135,7 @@ pub fn policyOf(c: anytype) [13]u64 {
-     grids.update(std.mem.asBytes(&k.nvfp4.resident));
-     grids.update(std.mem.asBytes(&k.fp8.resident));
-     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
+@@ -140,6 +140,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             grids.update(std.mem.asBytes(&k.nvfp4.resident));
+             grids.update(std.mem.asBytes(&k.fp8.resident));
+             if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
 +    if (k.expert_tile) |x| if (x.fp4 != .off) grids.update(&.{ 'f', 'p', '4', @intFromEnum(x.fp4) }); // TF_FLASHNEXT_PROMPT_FP4_TC; off: unchanged
-     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
-     grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
-     if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
+             grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+             if (e.head_q.affine8 != null) grids.update("affine8-g32");
+             grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
 diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
-index 18cb69aad..a7d314c63 100644
+index b43bfbfbf..bcb2bd386 100644
 --- a/zig/src/families/flashnext/cuda_moe_native.zig
 +++ b/zig/src/families/flashnext/cuda_moe_native.zig
-@@ -67,8 +67,9 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
-             const pt = nvfp4_tile.size(self.k, n);
-             try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
-             const items = cuda.grouped.maxItems(pairs, e, pt);
--            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
--            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
-+            const q4: cuda.experts_tile.Rows4 = .{ .codes = s.fp4_codes, .scales = s.fp4_scales, .rowfac = s.fp4_rowfac };
-+            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
-+            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, q4.withRows(pairs));
-         },
-         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
-         else => return error.UnsupportedQuantization,
+@@ -105,8 +105,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     // Keep the interleaved 11-slot scan: only E and the routed launch bound change.
+                     try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+                     const items = cuda.grouped.maxItems(item_pairs, e, pt);
+-                    try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+-                    try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
++                    const q4: cuda.experts_tile.Rows4 = .{ .codes = s.fp4_codes, .scales = s.fp4_scales, .rowfac = s.fp4_rowfac };
++                    try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip, q4.withRows(n));
++                    try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip, q4.withRows(pairs));
+                 },
+                 .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots, native.world),
+                 .bf16 => {
 diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile.zig b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-index 3c513a81d..a5a35bbbb 100644
+index e4cbf6006..0130bb1b1 100644
 --- a/zig/src/families/flashnext/cuda_nvfp4_tile.zig
 +++ b/zig/src/families/flashnext/cuda_nvfp4_tile.zig
-@@ -15,8 +15,12 @@ pub fn size(k: anytype, n: usize) usize {
+@@ -16,8 +16,12 @@ pub fn size(k: anytype, n: usize) usize {
+     return cuda.experts.promptTile(.nvfp4);
  }
- 
- /// Prompt tiles may select the K32 pipeline; decode calls take the decode form in equal waves; same bits.
+ /// FACT128 uses its WM=2 entries; K32 remains a 64-pair alternative; decode calls retain equal waves and the same bits.
 -pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32) !void {
--    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip);
+-    if (pt == 64) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip);
 +/// `q`: the pass's NVFP4 rows scratch, which TF_FLASHNEXT_PROMPT_FP4_TC's tiles take (none: the W4A16 tiles).
 +/// The FP4 tiles take an epilogue at every pass size (decode and verify too): a row's W4A4 sums then do not depend on
 +/// the pass it lands in (chunking, cached prefixes, drafts), as the W4A16 forms' do not.
 +pub fn run(k: anytype, pt: usize, s: cuda.Stream, epi: cuda.experts.Epi, in: cuda.experts.Rows, l: cuda.experts.Layer, p: cuda.grouped.Plan, out: u64, items: usize, skip: i32, q: cuda.experts_tile.Rows4) !void {
 +    if (k.expert_tile) |*tile| if (tile.fp4Takes(epi) and q.codes != 0) return tile.run(s, epi, in, l, p, out, items, skip, q);
-+    if (pt != 16) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip, .{});
-     const launch = if (pt == 16) &cuda.experts_waves.run else &cuda.experts.Nvfp4Experts.runFact;
++    if (pt == 64) if (k.expert_tile) |*tile| if (tile.takes(epi)) return tile.run(s, epi, in, l, p, out, items, skip, .{});
+     const launch = if (pt == 16) &cuda.experts_waves.run else if (pt == 128) &cuda.experts.Nvfp4Experts.runFact128 else &cuda.experts.Nvfp4Experts.runFact;
      return launch(&k.nvfp4, s, epi, in, l, p, out, items, skip);
  }
 diff --git a/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig b/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
-index 6cbf5df1e..b1bc02a95 100644
+index 707e6b032..9cb332599 100644
 --- a/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
 +++ b/zig/src/families/flashnext/cuda_nvfp4_tile_test.zig
-@@ -33,29 +33,29 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
+@@ -34,23 +34,23 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
      const s: cuda.Stream = .{ .d = &driver, .handle = null };
      const layer: cuda.experts.Layer = .{ .format = .nvfp4, .up = 20, .down = 30, .up_scale = 40, .down_scale = 50, .width = 160, .dims = 256, .experts = 6, .limit = 3 };
      const plan: cuda.grouped.Plan = .{ .items = 60, .counts = 70, .members = 80, .rank = 90, .hist = 100 };
@@ -670,6 +675,8 @@ index 6cbf5df1e..b1bc02a95 100644
      try t.expectEqual(@as(usize, 32), Mock.selected);
      try t.expectEqualSlices(u64, &baseline_down, &Mock.args);
      try t.expectEqual(cuda.experts_tile.Tile.shared[1], Mock.shared);
+@@ -67,7 +67,7 @@ test "K32 family dispatch: flag off, decode and up-only fallback keep the actual
+     try t.expectEqual(@as(u32, 41984), Mock.shared);
      // decode, 5 blocks on 256 warps: half (fns[6]) at 3 items, classic at 30 (one wave), waves (fns[4]) at 60
      for ([_]usize{ 3, 30, 60 }, [_]usize{ 7, 1, 5 }) |items, id| {
 -        try tile.run(&k, 16, s, .up, .{ .x = 10, .stride = 256, .slots = 3 }, layer, plan, 110, items, 5);

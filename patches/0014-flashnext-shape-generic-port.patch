@@ -1,0 +1,238 @@
+diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
+index 961a61e78..d57a8d304 100644
+--- a/zig/src/cuda/qmmf.zig
++++ b/zig/src/cuda/qmmf.zig
+@@ -355,9 +355,9 @@ pub const Lane = struct {
+     pub fn matmulPromptMxTile(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, small: bool) !void {
+         const fns = l.prompt_mx orelse return error.PromptTileUnavailable;
+         if (w.mode != .mxfp8) return error.PromptTileUnavailable;
+-        const tile: usize = if (small) 64 else 128;
+-        const rows_t = (m + tile - 1) / tile;
+-        const band = @max(1, @min(rows_t, (12 << 20) / (tile * w.k * 2)));
++        const edge: usize = if (small) 64 else 128;
++        const rows_t = (m + edge - 1) / edge;
++        const band = @max(1, @min(rows_t, (12 << 20) / (edge * w.k * 2)));
+         var args: launch_.Args = .{};
+         args.add(x);
+         args.add(w.codes);
+@@ -371,7 +371,7 @@ pub const Lane = struct {
+         args.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
+         args.add(@as(i32, @intCast(band)));
+         try launch_.launch(fns[@backingInt(out)][@intFromBool(small)], .{
+-            .grid = .{ .x = @intCast(rows_t * ((w.n + tile - 1) / tile)), .y = 1, .z = 1 },
++            .grid = .{ .x = @intCast(rows_t * ((w.n + edge - 1) / edge)), .y = 1, .z = 1 },
+             .block = .{ .x = if (small) 128 else 256, .y = 1, .z = 1 },
+             .shared = if (small) prompt_mx64_shared else prompt_mx_shared,
+         }, s, &args);
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index be2f2dfa1..a3479320a 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -393,7 +393,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+ 
+     /// Inputs the FP4 rows scratch holds: the gate/up's tokens or the down's pairs, whichever is more.
+     fn fp4Rows(cap: usize) usize {
+-        return @max(cap * dims, cap * slots * moe_w);
++        return @max(cap * dims, cap * slots * S.moe_w);
+     }
+ 
+             /// Bytes `alloc(cap)` takes on the device.
+diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
+index 7377680a0..600b4dec4 100644
+--- a/zig/src/families/flashnext/cuda_disk.zig
++++ b/zig/src/families/flashnext/cuda_disk.zig
+@@ -17,8 +17,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         /// An engine's --kv-cache format (bf16 where it keeps none, as the host fakes).
+         fn kvOf(e: anytype) @import("cuda_kv.zig").Kv {
+             const T = @TypeOf(e);
+-            const S = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
+-            return if (@hasField(S, "kv")) e.kv else .bf16;
++            const E = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
++            return if (@hasField(E, "kv")) e.kv else .bf16;
+         }
+ 
+         /// The image's parts at `at`: words, then the state's own.
+diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
+index 081fb28c2..b04c5a580 100644
+--- a/zig/src/families/flashnext/cuda_glue.zig
++++ b/zig/src/families/flashnext/cuda_glue.zig
+@@ -334,7 +334,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 ptrs(&a, &.{ proj, pos, q_scale, k_scale, i_scale, inv, q, kc, vc, iq, ikc });
+                 a.add(eps);
+                 ints(&a, &.{ h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half });
+-                try go(g.f.prep_kv8, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
++                try go(g, g.f.prep_kv8, s, .{ rows, h.q + h.kv + wt.index_heads + 1, 1 }, tile_head_dim, 0, &a);
+             }
+ 
+             /// attnChunks over fp8 caches: one buffer a tile whatever the rows (the codes are widened as they are staged).
+@@ -348,7 +348,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 ints(&a, &.{ h.q, kv, group, 512, if (qsa) wt.nch else wt.dense_nch });
+                 a.add(@as(f32, 0.0625));
+                 ints(&a, &.{ wt.index_idw, @intFromBool(qsa) });
+-                try go(g.f.chunks_kv8, s, .{ rows, kv, chunks }, 128, oneSmem(), &a);
++                try go(g, g.f.chunks_kv8, s, .{ rows, kv, chunks }, 128, oneSmem(), &a);
+             }
+ 
+             /// attnFused over fp8 caches.
+@@ -362,8 +362,8 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 ints(&a, &.{ h.q, kv, group, 512 });
+                 a.add(@as(f32, 0.0625));
+                 ints(&a, &.{ wt.index_idw, 1 });
+-                if (g.raw_kv8) return go(g.f.fused_kv8_raw, s, .{ rows, kv, 1 }, 128, rawSmem(@intCast(group)), &a);
+-                try go(g.f.fused_kv8, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
++                if (g.raw_kv8) return go(g, g.f.fused_kv8_raw, s, .{ rows, kv, 1 }, 128, rawSmem(@intCast(group)), &a);
++                try go(g, g.f.fused_kv8, s, .{ rows, kv, 1 }, 128, oneSmem(), &a);
+             }
+ 
+             pub fn attnMerge(g: *const Glue, s: cuda.Stream, po: u64, pm: u64, pl: u64, pos: u64, out: u64, nk: u64, sparse: u64, rows: usize, h: Heads, qsa: bool) !void {
+@@ -392,7 +392,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
+                     if (pg.pt != 0) a.add(pg);
+                     // TF_FLASHNEXT_QSA_TC: the bf16 tensor-core scores (not the same bits), 16 rows a CTA; pages keep the exact kernel
+-                    if (g.qsa_tc and pg.pt == 0) return go(g.f.scores_tc, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 256, 0, &a);
++                    if (g.qsa_tc and pg.pt == 0) return go(g, g.f.scores_tc, s, .{ cdiv(rows, 16), cdiv(blocks, 256), 1 }, 256, 0, &a);
+                     const f = if (pg.pt != 0) g.f.scores_paged else g.f.scores_tile;
+                     return g.go(f, s, .{ cdiv(rows, 8), cdiv(blocks, 256), 1 }, 256, 0, &a);
+                 }
+@@ -482,7 +482,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         a.add(w.scale);
+         ptrs(&a, &.{ norm, mixed, sums });
+         ints(&a, &.{ rows, w.k, ldx, band });
+-        try go(g.f.up_mix_k32, s, .{ rows_t * (2560 / 32), 1, 1 }, 256, cuda.qmmf.prompt_k32_shared, &a);
++        try go(g, g.f.up_mix_k32, s, .{ rows_t * (2560 / 32), 1, 1 }, 256, cuda.qmmf.prompt_k32_shared, &a);
+             }
+ 
+             pub fn sharedSwiGLU(g: *const Glue, s: cuda.Stream, gate: u64, up: u64, act: u64, rows: usize, width: usize) !void {
+@@ -597,7 +597,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 ptrs(&a, &.{ h, hout, pss, inj, y, wts, scale, norm });
+                 a.add(eps);
+                 ints(&a, &.{ topk, slots });
+-                try go(g.f.wbn_moe_b16, s, .{ rows, 1, 1 }, 256, 0, &a);
++                try go(g, g.f.wbn_moe_b16, s, .{ rows, 1, 1 }, 256, 0, &a);
+             }
+ 
+             /// hcWriteback mode 2 with the slots' rows in bf16 (TF_FLASHNEXT_MOE_B16).
+@@ -606,7 +606,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 var a: cuda.Args = .{};
+                 ptrs(&a, &.{ h, hout, pss, inj, y, wts });
+                 ints(&a, &.{ dims, streams, topk, slots });
+-                try go(g.f.wb_moe_b16, s, .{ rows, dims / 256, 1 }, 256, 0, &a);
++                try go(g, g.f.wb_moe_b16, s, .{ rows, dims / 256, 1 }, 256, 0, &a);
+             }
+ 
+             /// Mode 0: the streams' sums; 2: the MoE slots (fp32 y and weights) written back; 4: `world` fp32 K slices.
+diff --git a/zig/src/families/flashnext/cuda_head2.zig b/zig/src/families/flashnext/cuda_head2.zig
+index dd3406289..dabd84489 100644
+--- a/zig/src/families/flashnext/cuda_head2.zig
++++ b/zig/src/families/flashnext/cuda_head2.zig
+@@ -17,7 +17,7 @@
+ //! the full BF16 head on every fast pass and counts rows whose fn_row_best differs (expected 0).
+ const std = @import("std");
+ const cuda = @import("cuda");
+-const wt = @import("cuda_prompt_wt.zig");
++const wt = @import("cuda_prompt_wt.zig").NS(@import("cuda_shape.zig").flashnext); // a Flash Next shape (the fp8 cache and the two-stage head refuse the Qwen4 one)
+ const affine = @import("cuda_draft_affine.zig");
+ 
+ const vocab = wt.vocab;
+diff --git a/zig/src/families/flashnext/cuda_kv.zig b/zig/src/families/flashnext/cuda_kv.zig
+index c5f6d0958..52e232e3c 100644
+--- a/zig/src/families/flashnext/cuda_kv.zig
++++ b/zig/src/families/flashnext/cuda_kv.zig
+@@ -11,7 +11,7 @@
+ //! a CPU model of the arithmetic that the tests hold the CUDA formulas to.
+ 
+ const std = @import("std");
+-const wt = @import("cuda_prompt_wt.zig");
++const wt = @import("cuda_prompt_wt.zig").NS(@import("cuda_shape.zig").flashnext); // a Flash Next shape (the fp8 cache and the two-stage head refuse the Qwen4 one)
+ 
+ /// The attention caches' format of an engine; every sequence, draft cache and kept state of it uses the same one.
+ pub const Kv = enum {
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 4621b7711..494cc7d10 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -263,19 +263,20 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 }
+             };
+         }
+-    };
+ 
+-/// Device bytes each admitted stream allocates at a `window`-token cache on one rank: its sequence and, with the MTP head
+-/// (`head_ids` its draft vocabulary, null without it), the head's cache and window buffers.
+-pub fn streamBytes(kv: prompt.kv_format.Kv, window: usize, head_ids: ?usize, chunk: usize, tp_head: bool) usize {
++        /// Device bytes each admitted stream allocates at a `window`-token cache on one rank: its sequence and, with the MTP head
++        /// (`head_ids` its draft vocabulary, null without it), the head's cache and window buffers.
++        pub fn streamBytes(kv: prompt.kv_format.Kv, window: usize, head_ids: ?usize, chunk: usize, tp_head: bool) usize {
+     var n = prompt.seqBytesFor(kv, window, .full);
+     if (head_ids) |ids| {
+         n += mtp.Draft.bytesKv(window, ids, chunk, .full, kv);
+     } else if (tp_head) n += mtp.Draft.bytesKv(window, 1, chunk, .full, kv);
+     return n;
+-}
++        }
+ 
+-/// A stream's image rows: the features it holds and 16 bytes of each context position's row bookkeeping.
+-fn visionStreamBytes(v: anytype, context: usize) usize {
++        /// A stream's image rows: the features it holds and 16 bytes of each context position's row bookkeeping.
++        fn visionStreamBytes(v: anytype, context: usize) usize {
+     return @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").NS(S).dims * 2 + 16 * context;
++        }
++    };
+ }
+diff --git a/zig/src/families/flashnext/cuda_mtp_draft.zig b/zig/src/families/flashnext/cuda_mtp_draft.zig
+index d200bc18d..e138425a5 100644
+--- a/zig/src/families/flashnext/cuda_mtp_draft.zig
++++ b/zig/src/families/flashnext/cuda_mtp_draft.zig
+@@ -549,5 +549,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 try std.testing.expectEqual(cap * (2048 - 1056), Draft.bytesKv(cap, 100, 64, .full, .bf16) - Draft.bytesKv(cap, 100, 64, .full, .fp8));
+             }
+             try std.testing.expectEqual(@as(usize, 1056 + 256), Draft.bytesKv(6, 1, 1, .full, .fp8) - Draft.bytesKv(5, 1, 1, .full, .fp8));
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_seq_bytes.zig b/zig/src/families/flashnext/cuda_seq_bytes.zig
+index 3722d5d68..84556c1ce 100644
+--- a/zig/src/families/flashnext/cuda_seq_bytes.zig
++++ b/zig/src/families/flashnext/cuda_seq_bytes.zig
+@@ -112,5 +112,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             // 12 layers of 1,056 bytes a token against 2,048 (the MTP head's layer is counted by its draft cache)
+             const d = seqBytesFor(.bf16, max_tokens, .full) - seqBytesFor(.fp8, max_tokens, .full);
+             try std.testing.expectEqual(max_tokens * attn_n * (2048 - 1056), d);
++        }
+     };
+ }
+diff --git a/zig/src/families/flashnext/cuda_snap.zig b/zig/src/families/flashnext/cuda_snap.zig
+index a9570489f..6c257e691 100644
+--- a/zig/src/families/flashnext/cuda_snap.zig
++++ b/zig/src/families/flashnext/cuda_snap.zig
+@@ -346,10 +346,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             _ = @import("cuda_loop_snap_test.zig").NS(S);
+             _ = @import("cuda_loop_graphs.zig").NS(S); // the adapter's graph keys and pending-row logs
+         }
+-    };
+-}
+-
+-test "an fp8 state takes 1,056 + 256 bytes a layer and token, its head's cache too, and its pieces add up" {
++        test "an fp8 state takes 1,056 + 256 bytes a layer and token, its head's cache too, and its pieces add up" {
+     try std.testing.expectEqual(@as(usize, 12 * (1056 + 256)), bytesKv(1, .full, .fp8, null) - bytesKv(0, .full, .fp8, null));
+     try std.testing.expectEqual(@as(usize, 13 * (1056 + 256)), bytesKv(1, .full, .fp8, .fp8) - bytesKv(0, .full, .fp8, .fp8));
+     for ([_]usize{ 0, 1, 4, 4096 }) |at| try std.testing.expectEqual(bytes(at, true, .full), bytesKv(at, .full, .bf16, .bf16));
+@@ -365,9 +362,9 @@ test "an fp8 state takes 1,056 + 256 bytes a layer and token, its head's cache t
+     try std.testing.expectEqual(@as(usize, 2 * 512), ob.p[7].row);
+     // the in-pass marks' n-gram tail sits after the fp8 rows
+     try std.testing.expectEqual(@as(u64, bytesKv(8, .full, .fp8, null) - tail_bytes), layout.tail(8, .fp8));
+-}
++        }
+ 
+-test "a state of one cache format restores into no sequence of the other" {
++        test "a state of one cache format restores into no sequence of the other" {
+     var driver: cuda.Driver = undefined;
+     const stream: cuda.Stream = .{ .d = &driver, .handle = null };
+     for ([_][2]Kv{ .{ .bf16, .fp8 }, .{ .fp8, .bf16 } }) |pair| {
+@@ -376,4 +373,6 @@ test "a state of one cache format restores into no sequence of the other" {
+         try std.testing.expectError(error.KvFormat, restore(stream, &seq, null, &kept));
+         try std.testing.expectEqual(@as(usize, 0), seq.fed);
+     }
++        }
++    };
+ }

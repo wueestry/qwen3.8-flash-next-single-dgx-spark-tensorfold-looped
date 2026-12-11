@@ -1,8 +1,11 @@
+diff --git a/.nsfiles b/.nsfiles
+deleted file mode 100644
+index e69de29bb..000000000
 diff --git a/zig/kernels/cuda/qmmf.cu b/zig/kernels/cuda/qmmf.cu
-index ac36686ef..fdcd7c447 100644
+index 8a3016435..4828789a9 100644
 --- a/zig/kernels/cuda/qmmf.cu
 +++ b/zig/kernels/cuda/qmmf.cu
-@@ -402,8 +402,148 @@ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_bf16_half_c, BF16, 32, true)
+@@ -434,8 +434,148 @@ TF_QMMF_GROUP_ENTRY(tf_qmmf_group_bf16_half_c, BF16, 32, true)
  template __global__ void reduce_kernel<true>(const float* __restrict__, void* __restrict__, long long, int, float);
  template __global__ void reduce_kernel<false>(const float* __restrict__, void* __restrict__, long long, int, float);
  
@@ -152,10 +155,10 @@ index ac36686ef..fdcd7c447 100644
  // tf-cuda-test native-fp: e2m1_pairs == fp4pair on all words, codes x e4m3 scales; out: misses, first, checks
  extern "C" __global__ void tf_qmmf_native_fp4_check(unsigned long long* __restrict__ out) {
 diff --git a/zig/src/cuda/qmmf.zig b/zig/src/cuda/qmmf.zig
-index 9b157b621..1e214bc73 100644
+index 499ca917b..6ed5c6b38 100644
 --- a/zig/src/cuda/qmmf.zig
 +++ b/zig/src/cuda/qmmf.zig
-@@ -159,6 +159,12 @@ fn loadTiles(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function
+@@ -160,6 +160,12 @@ fn loadTiles(mod: Module, comptime mode: Mode, comptime wide: bool) ![7]Function
  pub const prompt_shared: u32 = 3 * (128 + 128) * group * 2 + 128;
  pub const prompt_rows: usize = 512;
  pub const prompt_k32_shared: u32 = 3 * (128 + 128) * 32 * 2;
@@ -168,19 +171,19 @@ index 9b157b621..1e214bc73 100644
  
  pub fn promptK32Symbol(comptime out: Out) [:0]const u8 {
      return std.fmt.comptimePrint("_ZN7tf_qmmf22qmmf_prompt_k32_kernelILb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", .{@intFromBool(out == .f32)});
-@@ -199,6 +205,9 @@ pub const Lane = struct {
-     prompt_quant: ?quant.PromptSet = null,
-     prompt_k32: ?[2]Function = null, // Out; unsplit BF16 prompt calls, loadPrompt() fills it on sm_12x
-     prompt_sms: usize = 0, // the device's SMs: the tile runs when its blocks fill more than half of them
+@@ -211,6 +217,9 @@ pub const Lane = struct {
+     bf16_narrow48_wk4: ?Function = null, // BF16 N<=48 SK=4 fused narrow tail GEMM (sm_80+)
+     bf16_narrow48_wk2: ?Function = null, // BF16 N<=48 SK=2 fused narrow tail GEMM (sm_80+)
+     bf16_prompt_k64: ?Function = null, // BF16 64x128 BK=64 fused prompt tile GEMM (sm_80+)
 +    prompt_mx: ?[2][2]Function = null, // Out, then 128 x 128 / 64 x 64: the relaxed MXFP8 prompt tile, loadPromptMx() fills it
 +    // the narrowest MXFP8 projection that tile takes: by the weight's width alone, so a row's bits never depend on its chunk
 +    prompt_mx_min: usize = 0,
      clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
      pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
  
-@@ -272,6 +281,20 @@ pub const Lane = struct {
-         l.prompt_sms = @intCast(@max(sms, 1));
-     }
+@@ -275,6 +284,20 @@ pub const Lane = struct {
+     /// The BF16 prompt tile on the current device if it is sm_12x; only families that timed their shapes call this.
+     pub const loadPrompt = @import("qmmf_prompt.zig").loadPrompt;
  
 +    /// The relaxed MXFP8 prompt tile (qmmf.cu prompt_mx_body) for MXFP8 weights `min_n` columns wide or more; 0: not loaded.
 +    /// Only families whose prompt passes may leave the exact kernels' bits call this.
@@ -199,9 +202,9 @@ index 9b157b621..1e214bc73 100644
      pub fn unload(l: *Lane) void {
          l.mod.unload();
      }
-@@ -303,6 +326,43 @@ pub const Lane = struct {
-             2 * promptBlocks(m, w.n) > l.prompt_sms;
-     }
+@@ -301,6 +324,43 @@ pub const Lane = struct {
+     /// The actual prompt selection: loaded tiles, the pinned slice plan, and blocks over half the SMs.
+     pub const usesPrompt = @import("qmmf_prompt.zig").usesPrompt;
  
 +    /// Whether a prompt pass's call takes the relaxed MXFP8 tile: loaded, and an MXFP8 weight `prompt_mx_min` wide or more.
 +    pub fn takesPromptMx(l: Lane, w: Weight) bool {
@@ -243,86 +246,289 @@ index 9b157b621..1e214bc73 100644
      /// matmul() writing y as `out` says: bf16, or fp32.
      pub fn matmulOut(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
          const p = planFor(m, w, l.clusters);
-@@ -421,6 +481,12 @@ test "tile shared bytes, slices and row tiles as the Python host picks them" {
-     try std.testing.expect(r.reduce and !r.cluster);
+@@ -469,6 +529,209 @@ pub fn packBf16(out: []u16, w: []const u16, n: usize, k: usize) void {
+ test {
+     _ = @import("qmmf_test.zig");
  }
- 
++
++test "tile shared bytes, slices and row tiles as the Python host picks them" {
++    try std.testing.expectEqual(@as(u32, 25600), sharedBytes(.fp8g, 16));
++    try std.testing.expectEqual(@as(u32, 33792), sharedBytes(.fp8g, 32));
++    try std.testing.expectEqual(@as(u32, 50176), sharedBytes(.fp8g, 64));
++    try std.testing.expectEqual(@as(u32, 25088), sharedBytes(.mxfp8, 16));
++    try std.testing.expectEqual(@as(u32, 33280), sharedBytes(.mxfp8, 32));
++    try std.testing.expectEqual(@as(u32, 49664), sharedBytes(.mxfp8, 64));
++    try std.testing.expectEqual(@as(u32, 17408), sharedBytes(.fp4, 16));
++    try std.testing.expectEqual(@as(u32, 25600), sharedBytes(.fp4, 32));
++    try std.testing.expectEqual(@as(u32, 41984), sharedBytes(.fp4, 64));
++    try std.testing.expectEqual(@as(u32, 24576), sharedBytes(.fp8, 16)); // no scale tile: 4 x (2048 + 4096)
++    try std.testing.expectEqual(@as(u32, 40960), sharedBytes(.bf16, 16)); // 4 x (2048 + 8192)
++    try std.testing.expectEqual(@as(u32, 65536), sharedBytes(.bf16, 64));
++    try std.testing.expectEqual(@as(u32, 2), splitK(7168, 2560)); // values from qmm.split_k itself
++    try std.testing.expectEqual(@as(u32, 8), splitK(2560, 6144));
++    try std.testing.expectEqual(@as(u32, 4), splitK(512, 2560));
++    try std.testing.expectEqual(@as(u32, 1), splitK(2560, 512));
++    try std.testing.expectEqual(@as(u32, 1), splitK(32768, 2560));
++    try std.testing.expectEqual(@as(u32, 16), bucket(1));
++    try std.testing.expectEqual(@as(u32, 32), bucket(17));
++    try std.testing.expectEqual(@as(u32, 64), bucket(300));
++    const p = plan(300, 2560, 6144, true);
++    try std.testing.expect(p.fused and p.bm == 64 and !p.cluster and !p.reduce);
++    const q = plan(3, 2560, 6144, true);
++    try std.testing.expect(!q.fused and q.cluster and q.bm == 16 and q.sk == 8);
++    const r = plan(3, 2560, 6144, false);
++    try std.testing.expect(r.reduce and !r.cluster);
++}
++
 +test "the relaxed MXFP8 prompt tile's two stages fit two blocks in an SM" {
 +    try std.testing.expectEqual(@as(u32, 49664), prompt_mx_shared);
 +    try std.testing.expect(2 * prompt_mx_shared <= 100 * 1024);
 +    try std.testing.expectEqual(@as(u32, 49664), prompt_mx64_shared);
 +}
 +
- test "instance names are qmmf.cu's" {
-     try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, 64, false, true, true));
-     try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 16, true, false, false));
++test "instance names are qmmf.cu's" {
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi64ELi64ELi1ELi4ELi4ELb1ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, 64, false, true, true));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi2ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.mxfp8, 16, true, false, false));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi3ELi16ELi64ELi1ELi4ELi4ELb0ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp8g, 16, true, false, false));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi64ELi64ELi1ELi4ELi4ELb0ELb0ELb1EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 64, false, true, false));
++    try std.testing.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi0ELi32ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.fp4, 32, true, false, true));
++}
++
++test "large BF16 tiles preserve pinned slices and leave decode and other formats unchanged" {
++    const w = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 8240, .k = 2560, .npad = 8320 }, 1);
++    for ([_]usize{ 1, 16, 64, 65, 511, 512, 1536, 4218 }) |m| {
++        try std.testing.expectEqual(m >= prompt_rows, promptEligible(m, w));
++        try std.testing.expectEqual(@as(u32, 1), planFor(m, w, true).sk);
++    }
++    var other = w;
++    other.mode = .fp8;
++    try std.testing.expect(!promptEligible(4218, other));
++    try std.testing.expectEqual(@as(u32, 98432), prompt_shared);
++    const hc_up: Weight = .{ .mode = .bf16, .codes = 0, .scales = 0, .n = 10240, .k = 320, .npad = 10240 };
++    try std.testing.expect(promptEligible(512, hc_up));
++    try std.testing.expect(!promptEligible(511, hc_up));
++    var narrow_up = hc_up;
++    narrow_up.n = 5120;
++    narrow_up.npad = 5120;
++    try std.testing.expect(!promptEligible(512, narrow_up));
++    const out = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 2560, .k = 3072, .npad = 2560 }, 4);
++    const p = planFor(4218, out, true);
++    try std.testing.expect(promptEligible(4218, out) and p.fused and p.sk == 4 and !p.reduce and !p.cluster);
++}
++
++test "the prompt tile runs only where its blocks fill more than half the SMs" {
++    const f: Function = .{ .d = undefined, .handle = @ptrFromInt(1) };
++    var lane: Lane = .{ .mod = undefined, .fns = undefined, .f32_fns = undefined, .reduce = undefined, .half = undefined, .prompt = @splat(@splat(f)), .prompt_sms = 48, .clusters = false };
++    const hc_down = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 324, .k = 10240, .npad = 384 }, 8);
++    const gate_up = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 640, .k = 2560, .npad = 640 }, 4);
++    const gdn = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 16480, .k = 2560, .npad = 16512 }, 1);
++    // a GB10's 48 SMs: HC down's 3 columns of blocks from 1,025 rows, shared gate/up's 5 from 513, wide ones from 512
++    for ([_]struct { w: Weight, m: usize, want: bool }{
++        .{ .w = hc_down, .m = 1024, .want = false }, .{ .w = hc_down, .m = 1025, .want = true },
++        .{ .w = gate_up, .m = 512, .want = false },  .{ .w = gate_up, .m = 513, .want = true },
++        .{ .w = gdn, .m = 512, .want = true },
++    }) |c| try std.testing.expectEqual(c.want, lane.usesPrompt(c.m, c.w));
++    lane.prompt_sms = 0; // a mocked lane without a device: no floor
++    try std.testing.expect(lane.usesPrompt(512, hc_down));
++}
++
++test "prompt dispatch changes CTA geometry and output instance without changing slices" {
++    const Trace = struct {
++        var calls: usize = 0;
++        var grid: u32 = 0;
++        var block: u32 = 0;
++        var shared: u32 = 0;
++        var id: usize = 0;
++        var sk: i32 = 0;
++        fn run(f: abi.Function, gx: c_uint, _: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, sm: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            calls += 1;
++            grid = gx;
++            block = bx;
++            shared = sm;
++            id = @intFromPtr(f);
++            sk = @as(*const i32, @ptrCast(@alignCast(args.?[9].?))).*;
++            return if (gz == 1) abi.success else 1;
++        }
++    };
++    var d: Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuLaunchKernel = Trace.run;
++    const base: Function = .{ .d = &d, .handle = @ptrFromInt(10) };
++    const fast: Function = .{ .d = &d, .handle = @ptrFromInt(20) };
++    const fused: Function = .{ .d = &d, .handle = @ptrFromInt(21) };
++    const wide: Function = .{ .d = &d, .handle = @ptrFromInt(23) };
++    const k32: Function = .{ .d = &d, .handle = @ptrFromInt(30) };
++    const k32_wide: Function = .{ .d = &d, .handle = @ptrFromInt(31) };
++    var lane: Lane = .{
++        .mod = undefined,
++        .fns = @splat(@splat(base)),
++        .f32_fns = @splat(@splat(base)),
++        .reduce = @splat(base),
++        .half = @splat(@splat(@splat(base))),
++        .half_below = 0,
++        .prompt = .{ .{ fast, fused }, .{ fast, wide } },
++        .prompt_k32 = .{ k32, k32_wide },
++        .clusters = false,
++    };
++    const s: Stream = .{ .d = &d, .handle = null };
++    var w = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 8240, .k = 2560, .npad = 8320 }, 1);
++    for ([_]usize{ 1, 65, 511, 512, 4218 }) |m| {
++        Trace.calls = 0;
++        try lane.matmul(s, 0, w.k, m, w, 0, 0);
++        const fast_path = m >= prompt_rows;
++        const bm: usize = if (fast_path) 128 else bucket(m);
++        const cols: usize = if (fast_path) 128 else 64;
++        try std.testing.expectEqual(@as(usize, 1), Trace.calls);
++        try std.testing.expectEqual(@as(usize, if (fast_path) 30 else 10), Trace.id);
++        try std.testing.expectEqual(@as(u32, if (fast_path) 256 else 128), Trace.block);
++        try std.testing.expectEqual(if (fast_path) prompt_k32_shared else sharedBytes(.bf16, @intCast(bm)), Trace.shared);
++        try std.testing.expectEqual((m + bm - 1) / bm * ((w.n + cols - 1) / cols), Trace.grid);
++        try std.testing.expectEqual(@as(i32, 1), Trace.sk);
++    }
++    w = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 2560, .k = 3072, .npad = 2560 }, 4);
++    try lane.matmulF32(s, 0, w.k, 4218, w, 0, 0);
++    try std.testing.expectEqual(@as(usize, 23), Trace.id);
++    try std.testing.expectEqual(@as(i32, 4), Trace.sk);
++    try std.testing.expectEqual(prompt_shared, Trace.shared);
++    for ([_]u32{ 2, 4, 8 }) |sk| {
++        w = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 2560, .k = 6144, .npad = 2560 }, sk);
++        for ([_]bool{ false, true }) |clusters| for ([_]Out{ .bf16, .f32 }) |out| for ([_]usize{ 512, 1536, 4218 }) |m| {
++            lane.clusters = clusters;
++            Trace.calls = 0;
++            try lane.matmulOut(s, 0, w.k, m, w, 0, out, 0);
++            try std.testing.expectEqual(@as(usize, 1), Trace.calls);
++            try std.testing.expectEqual(@as(usize, if (out == .f32) 23 else 21), Trace.id);
++            try std.testing.expectEqual(prompt_shared, Trace.shared);
++            try std.testing.expectEqual((m + 127) / 128 * 20, Trace.grid);
++            try std.testing.expectEqual(@as(i32, @intCast(sk)), Trace.sk);
++        };
++    }
++    w = try pinned(w, 1);
++    try lane.matmulF32(s, 0, w.k, 4218, w, 0, 0);
++    try std.testing.expectEqual(@as(usize, 31), Trace.id);
++    try std.testing.expectEqual(prompt_k32_shared, Trace.shared);
++    lane.prompt_k32 = null;
++    try lane.matmulF32(s, 0, w.k, 4218, w, 0, 0);
++    try std.testing.expectEqual(@as(usize, 20), Trace.id);
++    try std.testing.expectEqual(prompt_shared, Trace.shared);
++    w = try pinned(w, 4);
++    lane.prompt = null;
++    try lane.matmulF32(s, 0, w.k, 4218, w, 0, 0);
++    try std.testing.expectEqual(@as(usize, 10), Trace.id);
++    try std.testing.expectEqual(@as(i32, 4), Trace.sk);
++}
++
++test "a dependent lane launches its decode tile and reduce dependent, its prompt tile plain" {
++    const Seen = struct {
++        var plain: usize = 0;
++        var dependent: usize = 0;
++        fn run(_: abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            plain += 1;
++            return abi.success;
++        }
++        fn ex(c: *const abi.LaunchConfig, _: abi.Function, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
++            if (c.attrs) |attrs| for (attrs[0..c.num_attrs]) |at| if (at.id == .programmatic_stream_serialization and at.value.int == 1) {
++                dependent += 1;
++                return abi.success;
++            };
++            plain += 1;
++            return abi.success;
++        }
++    };
++    var d: Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuLaunchKernel = Seen.run;
++    d.api.cuLaunchKernelEx = Seen.ex;
++    const f: Function = .{ .d = &d, .handle = @ptrFromInt(10) };
++    var lane: Lane = .{ .mod = undefined, .fns = @splat(@splat(f)), .f32_fns = @splat(@splat(f)), .reduce = @splat(f), .half = @splat(@splat(@splat(f))), .half_below = 0, .prompt = .{ .{ f, f }, .{ f, f } }, .prompt_k32 = .{ f, f }, .clusters = false, .pdl = true };
++    const s: Stream = .{ .d = &d, .handle = null };
++    const w = try pinned(Weight{ .mode = .bf16, .codes = 0, .scales = 0, .n = 2560, .k = 6144, .npad = 2560 }, 4);
++    try lane.matmulOut(s, 0, w.k, 1, w, 0, .bf16, 0x1000); // a decode row: the 16-row tile's 4 slices, then their reduce
++    try std.testing.expectEqual(@as(usize, 2), Seen.dependent);
++    try std.testing.expectEqual(@as(usize, 0), Seen.plain);
++    try lane.matmulOut(s, 0, w.k, 4218, w, 0, .bf16, 0x1000); // the prompt tile does not wait: plain
++    try std.testing.expectEqual(@as(usize, 2), Seen.dependent);
++    try std.testing.expectEqual(@as(usize, 1), Seen.plain);
++    lane.pdl = false;
++    try lane.matmulOut(s, 0, w.k, 1, w, 0, .bf16, 0x1000);
++    try std.testing.expectEqual(@as(usize, 2), Seen.dependent);
++    try std.testing.expectEqual(@as(usize, 3), Seen.plain);
++}
++
+ test {
+     _ = @import("qmmf_many.zig");
+     _ = @import("qmmf_quant.zig");
 diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
-index bd4d491cd..5f6f355f2 100644
+index a24619383..275b4b940 100644
 --- a/zig/src/families/flashnext/cuda_batch.zig
 +++ b/zig/src/families/flashnext/cuda_batch.zig
-@@ -129,7 +129,7 @@ pub fn Pass(comptime Tri: type) type {
+@@ -133,7 +133,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
  
-         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
-         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
--            return if (w.isSplitParts()) hc.laneParts(self, x, w, out, m, sk) else tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri));
+                 /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); the slices.
+                 pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+-                    return if (w.isSplitParts()) hc.laneParts(self, x, w, out, m, sk) else tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri));
 +            return if (w.isSplitParts()) hc.laneParts(self, x, w, out, m, sk) else tiles.matmul(self.k, self.stream, x, xs, w, out, part, self.s.native_part, m, sk, tiles.reducedOk(self.tri), self.hooks.prompt);
-         }
-         pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
-             return ops.sumSlices(self.k, self.stream, part, out, bf16, n, sk);
+                 }
+                 pub fn sumSlices(self: *Self, part: u64, out: u64, bf16: bool, n: usize, sk: usize) !void {
+                     return ops.sumSlices(self.k, self.stream, part, out, bf16, n, sk);
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index 3bc112a11..58fd56b02 100644
+index c4bf5a248..b812785ff 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -44,6 +44,7 @@ pub const Forms = struct {
-     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
-     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
-     tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
-+    mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
+@@ -55,6 +55,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+             tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
+             tfq5_mma: bool = false, // TF_FLASHNEXT_TFQ5_MMA
++            mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
  
-     pub fn resolve() Forms {
-         return .{
-@@ -55,6 +56,7 @@ pub const Forms = struct {
-             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
-             .readout_fused = @import("readout_fused.zig").on(),
-             .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
-+            .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
-         };
-     }
+             pub fn resolve() Forms {
+                 return .{
+@@ -68,6 +69,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                     .readout_fused = @import("readout_fused.zig").on(),
+                     .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
+                     .tfq5_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ5_MMA", false) catch false,
++                    .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
+                 };
+             }
  
-@@ -146,6 +148,7 @@ pub const Kernels = struct {
-         errdefer k.native_lane.unload();
-         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
-         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
-+        try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
-         const sms = try currentSmCount(d);
-         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
-         errdefer k.nvfp4.unload();
-@@ -177,6 +180,13 @@ pub const Kernels = struct {
-         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
-     }
+@@ -178,6 +180,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 k.native_lane.pdl = k.pdl;
+                 const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
+                 if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
++                try k.native_lane.loadPromptMx(k.forms.mx_min_n); // prompt passes only (nativeMatmulFor)
+                 const sms = try currentSmCount(d);
+                 k.affine8_mod = try cuda.Module.load(d, cuda.kernels.affine8);
+                 errdefer k.affine8_mod.unload();
+@@ -227,6 +230,19 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 return error.UnexpectedTensor;
+             }
  
-+    /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take the relaxed
-+    /// 128 x 128 MXFP8 tile (one fp32 chain over K, no slices: `y` holds the whole sum).
-+    pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
-+        if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
-+        return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
-+    }
++            /// nativeMatmul, but a prompt pass's (`prompt`) MXFP8 projections of forms.mx_min_n columns or more take the relaxed
++            /// 128 x 128 MXFP8 tile (one fp32 chain over K, no slices: `y` holds the whole sum).
++            pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
++                if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
++                return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
++            }
 +
-     /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
-     pub fn profile() bool {
-         // the startup check refused every malformed value already, so a plain default stands here
++            /// projectionMatmul, with a prompt pass's MXFP8 projections on the relaxed tile (nativeMatmulFor); an affine8 projection is the same.
++            pub fn projectionMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: @import("cuda_prompt_wt.zig").NS(S).Q4, y: u64, part: u64, out: cuda.qmmf.Out) !void {
++                if (w.native) |native| return k.nativeMatmulFor(prompt, s, x, ldx, m, native, y, part, out);
++                return k.projectionMatmul(s, x, ldx, m, w, y, part, out);
++            }
++
+             /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
+             pub fn profile() bool {
+                 // the startup check refused every malformed value already, so a plain default stands here
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index 0fd94e9a6..17e541f99 100644
+index 1819ef5a4..8dd560d35 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -136,6 +136,7 @@ pub fn policyOf(c: anytype) [13]u64 {
-     grids.update(std.mem.asBytes(&k.fp8.resident));
-     if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
-     grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
-+    grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
-     return .{
-         // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
-         e.chunk,
+@@ -142,6 +142,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (k.expert_tile) |x| grids.update(std.mem.asBytes(&x.resident));
+             grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
+             if (e.head_q.affine8 != null) grids.update("affine8-g32");
++            grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
+             return .{
+                 // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
+                 e.chunk,
 diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
 new file mode 100644
 index 000000000..672d80bf4
@@ -343,66 +549,66 @@ index 000000000..672d80bf4
 +    if (std.c.getenv("TF_FLASHNEXT_PROMPT_MX128") == null) try std.testing.expectEqual(@as(usize, 1024), mx128MinN());
 +}
 diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
-index a565e05fb..0611d1c3e 100644
+index cf6ca3dd2..aa28703c0 100644
 --- a/zig/src/families/flashnext/cuda_tiles.zig
 +++ b/zig/src/families/flashnext/cuda_tiles.zig
-@@ -42,14 +42,15 @@ pub fn reducedOk(tri: anytype) bool {
- }
- 
- /// x [m, k] times w: the native lane, the 16-row lane tile, or from 64 rows the prompt tile (folded with K slices).
--pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, reduced_ok: bool) !usize {
-+/// `reduced_ok`: the write-back reads tiles.reduced; `prompt`: a prompt pass's rows, which may take the relaxed MXFP8 tile (Kernels.nativeMatmulFor).
-+pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, reduced_ok: bool, prompt: bool) !usize {
-     if (w.native) |native| {
-         if (sk == 1) {
--            try k.nativeMatmul(stream, x, w.k, m, native, out, native_part, .bf16);
-+            try k.nativeMatmulFor(prompt, stream, x, w.k, m, native, out, native_part, .bf16);
-             return 1;
+@@ -46,14 +46,15 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
          }
-         // the native lane has reduced its own slices into one fp32 slice; its readers add the old zero slice's +0
--        try k.nativeMatmul(stream, x, w.k, m, native, part, native_part, .f32);
-+        try k.nativeMatmulFor(prompt, stream, x, w.k, m, native, part, native_part, .f32);
-         if (reduced_ok) return reduced;
-         // a captured writeback has no +0 variant: the old zero slice's clear, and its two slices summed
-         const bytes = m * w.n * 4;
+ 
+         /// x [m, k] times w: the native lane, the 16-row tile, or the prompt tile.
+-        pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, reduced_ok: bool) !usize {
++        /// `prompt`: a prompt pass's rows, which may take the relaxed MXFP8 tile (Kernels.nativeMatmulFor).
++        pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize, reduced_ok: bool, prompt: bool) !usize {
+             if (w.isNative()) {
+                 if (sk == 1) {
+-                    try k.projectionMatmul(stream, x, w.k, m, w, out, native_part, .bf16);
++                    try k.projectionMatmulFor(prompt, stream, x, w.k, m, w, out, native_part, .bf16);
+                     return 1;
+                 }
+                 // native lane reduced its slices into one fp32 slice; readers add old zero slice +0
+-                try k.projectionMatmul(stream, x, w.k, m, w, part, native_part, .f32);
++                try k.projectionMatmulFor(prompt, stream, x, w.k, m, w, part, native_part, .f32);
+                 if (reduced_ok) return reduced;
+                 // a captured writeback has no +0 variant: the old zero slice's clear, and its two slices summed
+                 const bytes = m * w.n * 4;
 diff --git a/zig/src/native/cuda_disk_policy_test.zig b/zig/src/native/cuda_disk_policy_test.zig
-index 143650094..5296714f8 100644
+index 45a6b4ef0..dd33e3a02 100644
 --- a/zig/src/native/cuda_disk_policy_test.zig
 +++ b/zig/src/native/cuda_disk_policy_test.zig
-@@ -186,6 +186,9 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
-     k.forms.tfq3_mma = true; // TF_FLASHNEXT_TFQ3_MMA=1: grouped FP16 MMA routed MoE prefill
+@@ -189,6 +189,9 @@ test "disk identity: Flash Next CUDA resolved prompt rows, kernel forms and expe
+     k.forms.tfq5_mma = true; // TF_FLASHNEXT_TFQ5_MMA=1: FP16 MMA routed MoE on every TFQ5 pass
      try changed.append(t.allocator, try flashKey(&x, &c));
-     k.forms.tfq3_mma = false;
+     k.forms.tfq5_mma = false;
 +    k.forms.mx_min_n = 0; // TF_FLASHNEXT_PROMPT_MX128=0: the MXFP8 projections on the exact kernels
 +    try changed.append(t.allocator, try flashKey(&x, &c));
 +    k.forms.mx_min_n = 1024;
      k.expert_tile = .{ .mod = undefined, .fns = undefined, .resident = .{ 64, 64 }, .selection = .up };
      const up = try flashKey(&x, &c);
      k.expert_tile.?.selection = .both; // the same grids: the selection alone moves the key
-@@ -226,7 +229,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+@@ -229,7 +232,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
      const env = @import("sys").env;
      const Engine = @typeInfo(@FieldType(flash.Cuda, "engine")).pointer.child;
      const Forms = @FieldType(@FieldType(Engine, "batch_k"), "forms");
--    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_TFQ3_MMA" };
-+    const names = [_][:0]const u8{"TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_TFQ3_MMA", "TF_FLASHNEXT_PROMPT_MX128"};
+-    const names = [_][:0]const u8{ "TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_TFQ3_MMA", "TF_FLASHNEXT_TFQ5_MMA" };
++    const names = [_][:0]const u8{"TF_FLASHNEXT_GDN_FUSED", "TF_FLASHNEXT_GDN_CHAIN_TPR", "TF_FLASHNEXT_HC_FUSE", "TF_FLASHNEXT_KEEP_INPASS", "TF_FLASHNEXT_READOUT_ROWS", "TF_FLASHNEXT_FACT_ROWS", "TF_FLASHNEXT_READOUT_FUSED", "TF_FLASHNEXT_TFQ3_MMA", "TF_FLASHNEXT_TFQ5_MMA", "TF_FLASHNEXT_PROMPT_MX128"};
      for (names) |n| _ = env.unsetenv(n);
      defer for (names) |n| {
          _ = env.unsetenv(n);
-@@ -241,7 +244,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
+@@ -244,7 +247,7 @@ test "disk identity: Flash Next CUDA prompt forms take each setting's value at l
      try t.expect(Forms.resolve().readout_fused); // TF_FLASHNEXT_READOUT_FUSED is on unless set to 0
      for (names) |n| _ = env.setenv(n, "0", 1);
      const never = std.math.maxInt(usize);
--    try t.expectEqualDeep(Forms{ .gdn_fused = false, .hc_fuse = false, .in_pass = false, .readout_rows = never, .fact_rows = never, .readout_fused = false, .tfq3_mma = false }, Forms.resolve());
-+    try t.expectEqualDeep(Forms{ .gdn_fused = false, .hc_fuse = false, .in_pass = false, .readout_rows = never, .fact_rows = never, .readout_fused = false, .tfq3_mma = false, .mx_min_n = 0 }, Forms.resolve());
+-    try t.expectEqualDeep(Forms{ .gdn_fused = false, .hc_fuse = false, .in_pass = false, .readout_rows = never, .fact_rows = never, .readout_fused = false, .tfq3_mma = false, .tfq5_mma = false }, Forms.resolve());
++    try t.expectEqualDeep(Forms{ .gdn_fused = false, .hc_fuse = false, .in_pass = false, .readout_rows = never, .fact_rows = never, .readout_fused = false, .tfq3_mma = false, .tfq5_mma = false, .mx_min_n = 0 }, Forms.resolve());
      _ = env.setenv("TF_FLASHNEXT_READOUT_ROWS", "128", 1);
-     _ = env.setenv("TF_FLASHNEXT_FACT_ROWS", "32", 1);
+     _ = env.setenv("TF_FLASHNEXT_FACT_ROWS", "128", 1); // 0, 64 or 128 only
      try t.expectEqual(@as(usize, 128), Forms.resolve().readout_rows);
 diff --git a/zig/tests/cuda/main.zig b/zig/tests/cuda/main.zig
-index 1d9128f76..6164b5c48 100644
+index 9311fa89a..73e28ea6a 100644
 --- a/zig/tests/cuda/main.zig
 +++ b/zig/tests/cuda/main.zig
-@@ -232,6 +232,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
-     if (std.mem.eql(u8, cmd, "nvfp4-nz5")) return @import("nvfp4_nz5_tests.zig").run(gpu);
+@@ -246,6 +246,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+     if (std.mem.eql(u8, cmd, "qmmf-sk1-contract")) return @import("contract_qmmf_sk1.zig").run(gpu);
      if (std.mem.eql(u8, cmd, "qmmf-prompt")) return @import("qmmf_prompt_tests.zig").run(gpu);
      if (std.mem.eql(u8, cmd, "qmmf-prompt-contract")) return @import("contract_qmmf_prompt.zig").run(gpu);
 +    if (std.mem.eql(u8, cmd, "qmmf-prompt-mx")) return @import("qmmf_prompt_mx_tests.zig").run(gpu);
@@ -410,10 +616,10 @@ index 1d9128f76..6164b5c48 100644
      if (std.mem.eql(u8, cmd, "qmmf-prompt-bench")) return @import("qmmf_prompt_tests.zig").bench(gpu);
      if (std.mem.eql(u8, cmd, "lane-half")) return lane_half_tests.run(gpu);
 diff --git a/zig/tests/cuda/main_usage.zig b/zig/tests/cuda/main_usage.zig
-index 48d27394e..2ce708123 100644
+index ee60b3018..f441c871a 100644
 --- a/zig/tests/cuda/main_usage.zig
 +++ b/zig/tests/cuda/main_usage.zig
-@@ -172,6 +172,7 @@ pub const usage =
+@@ -181,6 +181,7 @@ pub const usage =
      \\  qmmf-prompt-contract     K64 and K32 replacement gates with both new output controls
      \\  qmmf-prompt-repro        isolate M=65 N=8240 K=2560 SK=4 BF16 without clusters
      \\  qmmf-prompt-bench        rank0 normal-main weighted A-B-A timings, plus separate MTP hidden timings
