@@ -111,15 +111,31 @@ CONTAINER_NAME="${CONTAINER_NAME:-qwen38-flash-next-tf}"
 SERVED_NAME="${SERVED_NAME:-Qwen3.8-Flash-Next}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
+# LOOP=1 serves the looped adapter (TensorFold's --loop-adapter, v1.4.0): layers 16 to 31 run LOOP_PASSES times, each extra pass with its own
+# DeltaNet and attention slots and a LoRA from the adapter. Opt-in, off by default. --loop-passes 1 is bit-identical to stock.
+# Adapter: alesha-pro/Looped-Qwen3.8-Flash-Next (MIT), pinned by revision and SHA-256; its card recommends 2 passes for thinking prompts.
+# What it costs: at 2 passes the extra slots add about a third to the attention cache and decode runs at ~67 tok/s against ~86 upstream-measured at
+# 1 pass; TensorFold refuses the adapter with fp8 KV (this recipe's patch 0003), tp, slide, paging, the decode graph and pockets. So LOOP=1
+# defaults to bf16 KV, a 65,536-token window and 2 requests; raise CONTEXT or PARALLEL yourself if the memory check allows.
+LOOP="${LOOP:-0}"
+[[ "$LOOP" =~ ^[01]$ ]] || { echo "LOOP must be 0 or 1, not $LOOP" >&2; exit 1; }
+LOOP_PASSES="${LOOP_PASSES:-2}"
+LOOP_ID=alesha-pro/Looped-Qwen3.8-Flash-Next
+LOOP_REVISION=9e1acb67fc6909cb568a539173da19e24df133e8
+LOOP_FILE=ckpt_final.safetensors
+LOOP_SHA256=021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602
+loop_dir() { echo "$HF_CACHE/hub/models--${LOOP_ID//\//--}/snapshots/$LOOP_REVISION"; }
+_ctx_default=262144 _par_default=5 _kv_default=fp8
+if [[ "$LOOP" == 1 ]]; then _ctx_default=65536 _par_default=2 _kv_default=bf16; fi
 # Native window 262,144; the Flash Next CUDA engine of TensorFold 1.4.0 has no YaRN extension (it refuses a legacy rope_scaling), so this is also the maximum.
-CONTEXT="${CONTEXT:-262144}"
+CONTEXT="${CONTEXT:-$_ctx_default}"
 # Requests decoded together. The engine admits each one inside its own budget (MemAvailable after load, less
 # TENSORFOLD_MEMORY_RESERVE_GIB, and with VISION=1 less another 2 GiB kept for the vision helper) and refuses one
 # that would not fit. The pool is shared: streams grow on demand, so PARALLEL is a cap, not a promise that every
 # stream can sit at a full 262,144-token window at once. Measured on a 121 GiB Spark (NVIDIA FP4, fp8 KV, vision on): the
 # engine reports a 24.3 GiB sequence pool after load, one full 262,144 window is 4.4 GiB, so 5 streams x 262,144 fit
 # (21.9 GiB); 8 streams at full windows do not (35 GiB), they share the pool. 5 is the default for that reason.
-PARALLEL="${PARALLEL:-5}"
+PARALLEL="${PARALLEL:-$_par_default}"
 # Prompt rows a pass (v1.2.7's default is 1,536; the v1.1.4 build's patch 0006 used 3,072). 3,072 prefills about 4% faster on a Spark
 # (bench_streams.py, 4k to 126k tokens) for 0.8 GiB of the prompt cache; a stream decoding beside a prompt waits up to one pass for its token.
 export TF_FLASHNEXT_CHUNK="${TF_FLASHNEXT_CHUNK:-3072}"
@@ -194,7 +210,7 @@ export TF_FLASHNEXT_SHARED_DRAFTS="${TF_FLASHNEXT_SHARED_DRAFTS:-0}"
 export TF_FLASHNEXT_DRAFT_HEAD="${TF_FLASHNEXT_DRAFT_HEAD:-affine4}"
 # KV cache (--kv-cache). fp8 is the default (patch 0003): about 1.84x the pool of bf16, and lossy (~98.8% top-1 agreement with a
 # bf16 cache, so a free-running reply can differ). bf16 is exact: KV_DTYPE=bf16. FP8 works together with --vision.
-KV_DTYPE="${KV_DTYPE:-fp8}"
+KV_DTYPE="${KV_DTYPE:-$_kv_default}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
 DRAFTS="${DRAFTS:-1}"
@@ -243,6 +259,8 @@ kv_gib() {
   local ctx=${1:-$CONTEXT} bytes=30784
   [[ "$ctx" =~ ^[0-9]+$ ]] || ctx=$CONTEXT
   [[ "$KV_DTYPE" == fp8 ]] && bytes=17888
+  # a looped model keeps 4 more attention slots a pass past the first, on top of the 12 it has (DeltaNet slots are a fixed size, not counted here)
+  [[ "$LOOP" == 1 && "$LOOP_PASSES" =~ ^[1-9]$ ]] && bytes=$(( bytes * (12 + 4 * (LOOP_PASSES - 1)) / 12 ))
   echo $(( (bytes * ctx + 1073741823) / 1073741824 ))
 }
 # mem_need_gib <context>: MemAvailable a start needs: weights, one full window, scratch slack, the vision workspace
@@ -289,5 +307,6 @@ prepared_state() {
   label=$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || echo missing)
   rev=$(snapshot_rev)
   [[ "$ABLIT" != 1 ]] || extra=" ablit=$ABLIT_ID@$ABLIT_REVISION"
+  [[ "$LOOP" != 1 ]] || extra="$extra loop=$LOOP_ID@$LOOP_REVISION"
   echo "model=$MODEL_ID@$rev image=$label patches=$hash$extra"
 }

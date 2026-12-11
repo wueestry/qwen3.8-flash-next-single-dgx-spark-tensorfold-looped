@@ -17,6 +17,8 @@
 #   vision   VISION (0|1), VISION_URLS (0|1, public https media), PDF (0|1, PDF document parts through the engine's PDFium),
 #            VIDEO (0|1, video parts; puts the image's libtfvideo.so, FFmpeg 9.0.2, on the loader's path)
 #   ablit    ABLIT=1 serves NVIDIA's FP4 with the Keys house-qsa abliteration overlay (gated; needs an HF token); 0 is stock (default)
+#   loop     LOOP (0|1, opt-in looped adapter: layers 16-31 repeat LOOP_PASSES times, 2 by default; with LOOP=1 the defaults become bf16 KV,
+#            CONTEXT=65536, PARALLEL=2, and fp8 KV is refused)
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, GHCR_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), PULL, FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   every TENSORFOLD_* and TF_FLASHNEXT_* variable goes into the container
@@ -42,6 +44,10 @@ for v in THINKING DRAFTS VISION VISION_URLS PDF VIDEO; do [[ "${!v}" =~ ^[01]$ ]
 [[ "$VIDEO" != 1 || "$VISION" == 1 ]] || die "VIDEO=1 decodes through the vision path: start it with VISION=1 (the default)"
 [[ "$CHECKPOINT" != int4 ]] || die "CHECKPOINT=int4 is not served by this build: TensorFold 1.4.0's Flash Next CUDA engine has no INT4 path (use CHECKPOINT=nvfp4, the default; issue #98)"
 (( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.4.0's Flash Next engine has no YaRN extension"
+if [[ "$LOOP" == 1 ]]; then
+  [[ "$LOOP_PASSES" =~ ^[1-8]$ ]] || die "LOOP_PASSES is 1 to 8 (the adapter was trained for 4, its card recommends 2), not $LOOP_PASSES"
+  [[ "$KV_DTYPE" == bf16 ]] || die "LOOP=1 needs KV_DTYPE=bf16: TensorFold's loop adapter does not take this recipe's fp8 KV cache (patch 0003 refuses the pair)"
+fi
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 
 SERVE_ARGS=(--context "$CONTEXT" --parallel "$PARALLEL" --max-tokens "$MAX_TOKENS"
@@ -60,6 +66,12 @@ if [[ "$VISION" == 1 ]]; then
   # the engine's own ceiling for --vision-video-tokens is 64 to 262,144 rows; better to say so here than at serve time
   (( TENSORFOLD_VIDEO_TOKENS >= 64 && TENSORFOLD_VIDEO_TOKENS <= 262144 )) || die "TENSORFOLD_VIDEO_TOKENS is 64 to 262144 (the engine's range for --vision-video-tokens), not $TENSORFOLD_VIDEO_TOKENS"
   [[ "$VIDEO" == 1 ]] && SERVE_ARGS+=(--vision-video-tokens "$TENSORFOLD_VIDEO_TOKENS")
+fi
+if [[ "$LOOP" == 1 ]]; then
+  loop_file="$(loop_dir)/$LOOP_FILE"
+  if [[ ! -s "$loop_file" ]]; then missing_loop="the loop adapter is not in $HF_CACHE ($LOOP_ID @ ${LOOP_REVISION:0:8}): run LOOP=1 ./scripts/prepare.sh to download it"
+    if [[ "${DRY_RUN:-0}" == 1 ]]; then warn "$missing_loop"; else die "$missing_loop"; fi; fi
+  SERVE_ARGS+=(--loop-adapter "/root/.cache/huggingface/${loop_file#"$HF_CACHE"/}" --loop-passes "$LOOP_PASSES")
 fi
 USER_ARGS=("$@")
 arg_value() {
@@ -93,6 +105,7 @@ printf '%s  %s · %s at once · %s-token window · %s KV · vision %s · drafts 
   "$(arg_value --parallel)" "$(arg_value --context)" "$KV_DTYPE" \
   "$( [[ "$VISION" == 1 ]] && echo on || echo off)" \
   "$( [[ "$DRAFTS" == 1 ]] && echo MTP || echo off)" "$PORT" "$R"
+[[ "$LOOP" != 1 ]] || printf '%s  looped adapter: %s passes of layers 16-31 (%s @ %s)%s\n' "$D" "$LOOP_PASSES" "$LOOP_ID" "${LOOP_REVISION:0:8}" "$R"
 STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 

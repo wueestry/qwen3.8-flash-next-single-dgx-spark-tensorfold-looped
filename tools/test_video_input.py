@@ -43,9 +43,10 @@ def one(text: str, pattern: str) -> str:
 # ---- the patches stay one numbered series, with the video one in it ---------------------------
 
 numbers = sorted(int(p.name[:4]) for p in (ROOT / "patches").glob("[0-9][0-9][0-9][0-9]-*.patch"))
+# a retired patch (0001 and 0012 since v1.4.0) leaves its number unused: gaps are fine, repeats and a missing video patch are not
 check(
-    "patches/ is one unbroken series that includes the video patch",
-    ([] if numbers == list(range(1, len(numbers) + 1)) else [f"patch numbers are {numbers}, expected 1..{len(numbers)}"])
+    "patches/ is one numbered series that includes the video patch",
+    ([] if numbers and len(set(numbers)) == len(numbers) else [f"patch numbers repeat or are absent: {numbers}"])
     + ([] if list((ROOT / "patches").glob("0005-*video*.patch")) else ["no 0005 video patch in patches/"]),
 )
 

@@ -299,5 +299,16 @@ if [[ "$ABLIT" == 1 ]]; then
   info=$(python3 -I -c "$CHECK_PY" "$HF_CACHE/$ABLIT_VIEW_SUB" 2>&1) || die "the checkpoint at $HF_CACHE/$ABLIT_VIEW_SUB is not ready: $info"
   log "ABLIT=1 checkpoint OK ($ABLIT_VIEW_SUB): $info"
 fi
+if [[ "$LOOP" == 1 ]]; then
+  loop_snap="$(loop_dir)"
+  log "Downloading the loop adapter ($LOOP_FILE, ~281 MB) from $LOOP_ID @ ${LOOP_REVISION:0:8}"
+  if ! download "$LOOP_ID" "$LOOP_REVISION" "ckpt_final.*"; then
+    [[ -s "$loop_snap/$LOOP_FILE" ]] || die "$LOOP_ID: the download failed"
+    warn "$LOOP_ID: could not reach Hugging Face; using the adapter already here (${LOOP_REVISION:0:8})"
+  fi
+  [[ -s "$loop_snap/$LOOP_FILE" ]] || die "$LOOP_ID: no adapter at $loop_snap/$LOOP_FILE after the download"
+  [[ "$(sha256sum "$loop_snap/$LOOP_FILE" | cut -d' ' -f1)" == "$LOOP_SHA256" ]] || die "$loop_snap/$LOOP_FILE does not match the pinned SHA-256 $LOOP_SHA256"
+  log "Loop adapter OK (SHA-256 verified): $loop_snap/$LOOP_FILE"
+fi
 prepared_state > "$PREPARED_MARKER"
 log "Done. Start the server with ./start.sh (port $PORT)."

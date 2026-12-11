@@ -224,6 +224,36 @@ is active with `docker inspect -f '{{.Config.Cmd}}' qwen38-flash-next-tf`: the p
 numbers (refusal32 32/32 on a thinking-off run of their TensorFold recipe) are theirs, not measured here. The edit changes the weights, so replies differ from the stock checkpoint's: the byte-identical
 checks in this repository compare a build against itself, not `ABLIT=1` against `ABLIT=0`.
 
+## Loop adapter (opt-in)
+
+`LOOP=1` serves the looped adapter [alesha-pro/Looped-Qwen3.8-Flash-Next](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next) (MIT) through
+TensorFold's `--loop-adapter` (v1.4.0): layers 16 to 31 run `LOOP_PASSES` times (default 2, the adapter card's recommendation), each extra pass with its
+own DeltaNet and attention slots and a LoRA from the adapter. `--loop-passes 1` is stock. The adapter file is pinned by Hugging Face revision and
+SHA-256 (`scripts/config.sh`); `LOOP=1 ./scripts/prepare.sh` downloads and verifies it (~281 MB), and `./start.sh` refuses to start without it.
+
+```bash
+LOOP=1 ./scripts/prepare.sh
+LOOP=1 ./start.sh restart                 # 2 passes
+LOOP=1 LOOP_PASSES=1 ./start.sh restart   # same engine path, no extra passes
+```
+
+What it changes: TensorFold refuses the adapter with this recipe's fp8 KV cache, so `LOOP=1` defaults to `KV_DTYPE=bf16`, `CONTEXT=65536` and
+`PARALLEL=2` (a bf16 cache with the extra attention slots is about a third larger per token; raise them yourself if the memory check allows), and
+`LOOP=1 KV_DTYPE=fp8` stops with an error. Vision, MTP drafts and tool calls work with it.
+
+What it costs, measured on one Spark (v1.4.0, bf16 KV, 2 streams, vision on):
+
+| | 2 passes | 1 pass |
+|---|---|---|
+| decode, one stream, prose / code | 42.2 / 59.3 tok/s | 49.7 / 78.4 tok/s |
+| decode, two streams, total, prose / code | 78 / 110 tok/s | 95 / 143 tok/s |
+| prefill, 4k / 16k-token prompts | 818 / 838 tok/s | 2512 / 2529 tok/s |
+
+Prefill is about three times slower at 2 passes, so long prompts and agent loops pay most. The adapter card reports a gain on some reasoning
+benchmarks (LiveCodeBench +8 points) and losses on others (AIME, no-think HumanEval+), with about a third fewer tokens; none of that was re-measured
+here. Checked at 2 passes: `tools/exact.py --pad 3000`, `tools/toolcheck.py` (3/3), `tools/visioncheck.py`, `tools/prompt_reuse.py`. Not checked: answer
+quality, video, long windows. Use `LOOP_PASSES=1` for non-thinking prompts, as the card says.
+
 ## Images and video
 
 The model's own vision tower (27 layers, 0.84 GiB, from the same checkpoint) turns images into tokens. The engine
