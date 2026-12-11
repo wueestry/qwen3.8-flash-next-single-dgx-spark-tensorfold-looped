@@ -1,8 +1,8 @@
 diff --git a/docs/recipes/flash-next-cuda.md b/docs/recipes/flash-next-cuda.md
-index 86f29dd..bca1396 100644
+index ab1592b55..048361529 100644
 --- a/docs/recipes/flash-next-cuda.md
 +++ b/docs/recipes/flash-next-cuda.md
-@@ -57,6 +57,14 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
+@@ -71,6 +71,14 @@ a reply still does not depend on chunking, cached prefixes, drafts or concurrenc
  it is W4A4 arithmetic: replies differ from the W4A16 ones. On a GB10 it cuts the 16k prompt's routed gate-up from
  about 1.17 s to 0.6 s; decode gets slightly slower. Opt-in only.
  
@@ -18,10 +18,10 @@ index 86f29dd..bca1396 100644
  odd K32 groups and shared-expert skips. The normal CUDA kernel contract adds both replacement kernels and their
  rounding-order controls. Their compiler resource slots remain pending until measured for each served SM.
 diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
-index f2c78ca..9440a1b 100644
+index 380d51c42..953a53537 100644
 --- a/zig/build/cuda_kernels.zig
 +++ b/zig/build/cuda_kernels.zig
-@@ -70,7 +70,7 @@ pub const kernels = [_]Kernel{
+@@ -83,7 +83,7 @@ pub const kernels = [_]Kernel{
      .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
      .{ .name = "route_rows", .flags = glue }, // ours: router logits and softmax top-k rows (cuda/route_rows.zig)
      .{ .name = "flashnext_hc", .flags = glue }, // ours: Flash Next's hyper-connection and n-gram glue
@@ -31,7 +31,7 @@ index f2c78ca..9440a1b 100644
      .{ .name = "experts3_prefill", .flags = &.{"-O3"} },
      .{ .name = "moe", .flags = &.{"-O3"} }, // cuda/moe.py: softmax top-k routing with a sigmoid-gated shared expert
 diff --git a/zig/kernels/cuda/flashnext_attn.cu b/zig/kernels/cuda/flashnext_attn.cu
-index 0a2af2e..437d6bf 100644
+index 0a2af2e9f..437d6bf98 100644
 --- a/zig/kernels/cuda/flashnext_attn.cu
 +++ b/zig/kernels/cuda/flashnext_attn.cu
 @@ -33,6 +33,27 @@ __device__ __forceinline__ float rope(float xn, float xpn, int d, int half, int
@@ -157,7 +157,7 @@ index 0a2af2e..437d6bf 100644
  // The indexer scores 8 rows a block, every head, the sums in fn_qsa_scores' order (its bits).
 diff --git a/zig/kernels/cuda/flashnext_attn_raw.cuh b/zig/kernels/cuda/flashnext_attn_raw.cuh
 new file mode 100644
-index 0000000..e501038
+index 000000000..e501038e3
 --- /dev/null
 +++ b/zig/kernels/cuda/flashnext_attn_raw.cuh
 @@ -0,0 +1,278 @@
@@ -440,7 +440,7 @@ index 0000000..e501038
 +    fn_attn_raw::fused_kv8(Q, KC, VC, POS0, reinterpret_cast<__nv_bfloat16*>(OUT), IDS, NKR, SPR, H, HK, G, CH, SCALE, IDW, QSA);
 +}
 diff --git a/zig/src/families/flashnext/cuda_glue.zig b/zig/src/families/flashnext/cuda_glue.zig
-index 38ca4b0..93b682a 100644
+index dac93936b..9941f87ab 100644
 --- a/zig/src/families/flashnext/cuda_glue.zig
 +++ b/zig/src/families/flashnext/cuda_glue.zig
 @@ -16,6 +16,11 @@ fn chunkSmem(buffers: u32) u32 {

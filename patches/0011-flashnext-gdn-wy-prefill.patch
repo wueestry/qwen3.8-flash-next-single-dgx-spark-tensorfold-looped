@@ -1,8 +1,8 @@
 diff --git a/zig/kernels/cuda/flashnext_batch.cu b/zig/kernels/cuda/flashnext_batch.cu
-index c52f183..4b3473d 100644
+index 716d50279..50e97b77c 100644
 --- a/zig/kernels/cuda/flashnext_batch.cu
 +++ b/zig/kernels/cuda/flashnext_batch.cu
-@@ -587,3 +587,6 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
+@@ -588,3 +588,6 @@ extern "C" __global__ void fn_ep_picks(const int* __restrict__ picks, int* __res
  
  // The prompt GDN block in one kernel a value head (front, chain, gated norm; their bits), no fp32 rows through memory.
  #include "flashnext_gdn_fused.cuh"
@@ -11,7 +11,7 @@ index c52f183..4b3473d 100644
 +#include "flashnext_gdn_wy.cuh"
 diff --git a/zig/kernels/cuda/flashnext_gdn_wy.cuh b/zig/kernels/cuda/flashnext_gdn_wy.cuh
 new file mode 100644
-index 0000000..44ddf44
+index 000000000..44ddf44fd
 --- /dev/null
 +++ b/zig/kernels/cuda/flashnext_gdn_wy.cuh
 @@ -0,0 +1,394 @@
@@ -410,10 +410,10 @@ index 0000000..44ddf44
 +    gdn_wy::run<16, 48>(P, cs, cw, a_log, dt_bias, state_in, state_out, rows, norm_w, eps, out, xs, ys_out);
 +}
 diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
-index 9a53515..be68c87 100644
+index 5f6f355f2..824b6fce4 100644
 --- a/zig/src/families/flashnext/cuda_batch.zig
 +++ b/zig/src/families/flashnext/cuda_batch.zig
-@@ -265,7 +265,12 @@ pub fn Pass(comptime Tri: type) type {
+@@ -266,7 +266,12 @@ pub fn Pass(comptime Tri: type) type {
                  // the three in one kernel a value head: the same per-row op sequences, no fp32 rows through memory
                  const st = self.seq.state[li].ptr;
                  const in: gdn_fused.In = .{ .proj = s.proj, .conv = self.seq.conv[li].ptr, .cw = lw.cw.ptr, .a_log = lw.a_log.ptr, .dt = lw.dt.ptr, .state = st, .state_out = if (keep.state_out != 0) keep.state_out else st, .norm = lw.norm.ptr, .heads = h, .cuts = cuts };
@@ -428,26 +428,26 @@ index 9a53515..be68c87 100644
                  // pending rows (one GPU, whole heads: --tp refuses them): the window goes into the log after them
                  try late.front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
 diff --git a/zig/src/families/flashnext/cuda_batch_kernels.zig b/zig/src/families/flashnext/cuda_batch_kernels.zig
-index 8e71f1a..a77635f 100644
+index 81d4d87e7..79dc9ce72 100644
 --- a/zig/src/families/flashnext/cuda_batch_kernels.zig
 +++ b/zig/src/families/flashnext/cuda_batch_kernels.zig
-@@ -44,6 +44,7 @@ pub const Forms = struct {
-     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
+@@ -47,6 +47,7 @@ pub const Forms = struct {
+     tfq3_mma: bool = false, // TF_FLASHNEXT_TFQ3_MMA
      mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: the exact kernels in prompt passes too)
      shared_mx: bool = false, // TF_FLASHNEXT_PROMPT_SHARED_MX: the shared expert's prompt rows on that tile too
 +    gdn_wy: bool = false, // TF_FLASHNEXT_GDN_WY: prompt passes' DeltaNet chunkwise on tensor cores (not the same bits)
  
      pub fn resolve() Forms {
          return .{
-@@ -55,6 +56,7 @@ pub const Forms = struct {
-             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
+@@ -61,6 +62,7 @@ pub const Forms = struct {
+             .tfq3_mma = @import("sys").environment.read(bool, "TF_FLASHNEXT_TFQ3_MMA", false) catch false,
              .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
              .shared_mx = @import("cuda_prompt_knobs.zig").sharedMx(),
 +            .gdn_wy = @import("cuda_prompt_knobs.zig").gdnWy(),
          };
      }
- };
-@@ -80,6 +82,8 @@ pub const Kernels = struct {
+ 
+@@ -105,6 +107,8 @@ pub const Kernels = struct {
      /// The DeltaNet kernels for the whole layer's heads and for a rank's half under the head split (gdnSet).
      gdn: Gdn,
      gdn_h8: Gdn,
@@ -456,7 +456,7 @@ index 8e71f1a..a77635f 100644
      /// TF_FLASHNEXT_KEEP_LATE (whole heads only): the front into a stream's pending-row log, the chain with them.
      front_log: cuda.Function,
      chain_late: cuda.Function,
-@@ -144,6 +148,12 @@ pub const Kernels = struct {
+@@ -171,6 +175,12 @@ pub const Kernels = struct {
          k.select_lanes = try k.batch.function("fn_qsa_select_lanes");
          k.gdn = try Gdn.load(k.batch, "");
          k.gdn_h8 = try Gdn.load(k.batch, "_h8");
@@ -470,10 +470,10 @@ index 8e71f1a..a77635f 100644
          k.chain_late = try k.batch.function("fn_gdn_rows_late");
          k.lanes_keep = try k.batch.function("fn_gdn_lanes_keep");
 diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
-index 0e4e285..7561f7a 100644
+index d5df1d8d0..ecfb78923 100644
 --- a/zig/src/families/flashnext/cuda_batch_state.zig
 +++ b/zig/src/families/flashnext/cuda_batch_state.zig
-@@ -67,6 +67,10 @@ pub const chain_tpr_smem: u32 = 2 * 16 * (3 * 128 * 4 + 16);
+@@ -66,6 +66,10 @@ pub const chain_tpr_smem: u32 = 2 * 16 * (3 * 128 * 4 + 16);
  pub const gdn_fused_smem: u32 = chain_tpr_smem + 2 * 16 * 128 * 4 + 16 * 2 * 128 * 4 + 16 * 4;
  /// fn_gdn_fused's block: 256 chain threads and 128 producer threads.
  pub const gdn_fused_threads: u32 = 384;
@@ -485,10 +485,10 @@ index 0e4e285..7561f7a 100644
  const rows_tile: usize = cuda.experts.RowsExperts.tile;
  const plan_small: usize = cuda.grouped.small;
 diff --git a/zig/src/families/flashnext/cuda_disk.zig b/zig/src/families/flashnext/cuda_disk.zig
-index c7a4f99..2271ba2 100644
+index 13fe4ee5d..0f9c90942 100644
 --- a/zig/src/families/flashnext/cuda_disk.zig
 +++ b/zig/src/families/flashnext/cuda_disk.zig
-@@ -170,6 +170,7 @@ pub fn policyOf(c: anytype) [13]u64 {
+@@ -139,6 +139,7 @@ pub fn policyOf(c: anytype) [13]u64 {
      grids.update(std.mem.asBytes(&k.native_lane.prompt_sms)); // a BF16 prompt tile runs over half these SMs' worth
      grids.update(std.mem.asBytes(&f.mx_min_n)); // TF_FLASHNEXT_PROMPT_MX128: the MXFP8 projections on the relaxed prompt tile
      if (f.shared_mx) grids.update("shared_mx"); // TF_FLASHNEXT_PROMPT_SHARED_MX; off leaves the key as it was
@@ -497,7 +497,7 @@ index c7a4f99..2271ba2 100644
      return .{
          // TF_FLASHNEXT_CHUNK_SOLO and _CHUNK as resolved: a pass's rows alone, and beside a decoding stream
 diff --git a/zig/src/families/flashnext/cuda_gdn_fused.zig b/zig/src/families/flashnext/cuda_gdn_fused.zig
-index afa299d..3af66d9 100644
+index 5ca64e382..978b33b73 100644
 --- a/zig/src/families/flashnext/cuda_gdn_fused.zig
 +++ b/zig/src/families/flashnext/cuda_gdn_fused.zig
 @@ -35,6 +35,18 @@ pub fn launch(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u
@@ -520,7 +520,7 @@ index afa299d..3af66d9 100644
  pub fn norm(f: cuda.Function, stream: cuda.Stream, ys: u64, proj: u64, norm_w: u64, out: u64, xs: u64, rows: usize, heads: Heads) !void {
      var b: cuda.Args = .{};
 diff --git a/zig/src/families/flashnext/cuda_prompt_knobs.zig b/zig/src/families/flashnext/cuda_prompt_knobs.zig
-index 353e328..554b7a9 100644
+index 353e328a4..554b7a93d 100644
 --- a/zig/src/families/flashnext/cuda_prompt_knobs.zig
 +++ b/zig/src/families/flashnext/cuda_prompt_knobs.zig
 @@ -22,6 +22,16 @@ pub fn qsaTc() bool {
