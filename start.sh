@@ -202,13 +202,14 @@ step 3 "Launch: container $CONTAINER_NAME"
 CMD_PREFIX=()
 [[ "$VIDEO" == 1 ]] && CMD_PREFIX=(sh -c 'export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/opt/tensorfold/libexec/tfvideo"; exec "$@"' tfvideo)
 log "tensorfold-native serve $MODEL_ARG --name $SERVED_NAME --host $HOST --port $PORT ${SERVE_ARGS[*]} ${USER_ARGS[*]}"
-# Rootless docker: its "host" network is rootlesskit's, not the machine's, and a user-defined
-# bridge may not be reachable the same way. Only switch to dgx-hub-net on a rootful daemon.
-NET_ARGS=(--network host)
+# Rootless docker: join dgx-hub-net. The litellm gateway reaches this container by name on that network,
+# and a --network host container is unreachable from it (rootless docker's host namespace is private).
+# Rootful docker: --network host.
 if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
-  log "rootless docker detected: keeping --network host, not switching to dgx-hub-net"
-else
+  docker network inspect dgx-hub-net >/dev/null 2>&1 || docker network create dgx-hub-net >/dev/null
   NET_ARGS=(--network dgx-hub-net -p "127.0.0.1:$PORT:$PORT")
+else
+  NET_ARGS=(--network host)
 fi
 here_cmd=(docker run -d --name "$CONTAINER_NAME"
           --gpus all --ipc=host "${NET_ARGS[@]}"
