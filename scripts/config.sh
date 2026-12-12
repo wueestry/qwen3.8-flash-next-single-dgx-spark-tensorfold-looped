@@ -115,8 +115,8 @@ PORT="${PORT:-8888}"
 # DeltaNet and attention slots and a LoRA from the adapter. Opt-in, off by default. --loop-passes 1 is bit-identical to stock.
 # Adapter: alesha-pro/Looped-Qwen3.8-Flash-Next (MIT), pinned by revision and SHA-256; its card recommends 2 passes for thinking prompts.
 # What it costs: at 2 passes the extra slots add about a third to the attention cache and decode runs at ~67 tok/s against ~86 upstream-measured at
-# 1 pass; TensorFold refuses the adapter with fp8 KV (this recipe's patch 0003), tp, slide, paging, the decode graph and pockets. So LOOP=1
-# defaults to bf16 KV, a 65,536-token window and 2 requests; raise CONTEXT or PARALLEL yourself if the memory check allows.
+# 1 pass; TensorFold refuses the adapter with tp, slide, paging, the decode graph and pockets. fp8 KV with the adapter is this
+# recipe's patch 0015 and has not been tested on a GPU (KV_DTYPE=bf16 is the tested setting). LOOP=1 defaults to a 65,536-token window and 2 requests; raise CONTEXT or PARALLEL yourself if the memory check allows.
 LOOP="${LOOP:-0}"
 [[ "$LOOP" =~ ^[01]$ ]] || { echo "LOOP must be 0 or 1, not $LOOP" >&2; exit 1; }
 LOOP_PASSES="${LOOP_PASSES:-2}"
@@ -125,8 +125,8 @@ LOOP_REVISION=9e1acb67fc6909cb568a539173da19e24df133e8
 LOOP_FILE=ckpt_final.safetensors
 LOOP_SHA256=021b46c882468bd623b81a887ebd3ed2dcbc4c3a00a53e1ebb3b7c1d21230602
 loop_dir() { echo "$HF_CACHE/hub/models--${LOOP_ID//\//--}/snapshots/$LOOP_REVISION"; }
-_ctx_default=262144 _par_default=5 _kv_default=fp8
-if [[ "$LOOP" == 1 ]]; then _ctx_default=65536 _par_default=2 _kv_default=bf16; fi
+_ctx_default=262144 _par_default=5
+if [[ "$LOOP" == 1 ]]; then _ctx_default=65536 _par_default=2; fi
 # Native window 262,144; the Flash Next CUDA engine of TensorFold 1.4.2 has no YaRN extension (it refuses a legacy rope_scaling), so this is also the maximum.
 CONTEXT="${CONTEXT:-$_ctx_default}"
 # Requests decoded together. The engine admits each one inside its own budget (MemAvailable after load, less
@@ -210,7 +210,7 @@ export TF_FLASHNEXT_SHARED_DRAFTS="${TF_FLASHNEXT_SHARED_DRAFTS:-0}"
 export TF_FLASHNEXT_DRAFT_HEAD="${TF_FLASHNEXT_DRAFT_HEAD:-affine4}"
 # KV cache (--kv-cache). fp8 is the default (patch 0003): about 1.84x the pool of bf16, and lossy (~98.8% top-1 agreement with a
 # bf16 cache, so a free-running reply can differ). bf16 is exact: KV_DTYPE=bf16. FP8 works together with --vision.
-KV_DTYPE="${KV_DTYPE:-$_kv_default}"
+KV_DTYPE="${KV_DTYPE:-fp8}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 THINKING="${THINKING:-1}"
 DRAFTS="${DRAFTS:-1}"

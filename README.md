@@ -39,7 +39,7 @@ is unchanged.
 ## Performance
 
 > **The sparkDash tables below are the v1.1.4 build's** (TensorFold v1.1.4 with its patches `0001` to `0017`, 2026-10-27). The recipe now builds
-> TensorFold v1.4.2 with patches `0002` to `0014` ([What the patches are](#what-the-patches-are); the tables below are measurements of earlier builds: the A/B ran on v1.2.7 with `0001` to `0004`, and v1.4.2 has [its own numbers](#on-the-v142-build)); sparkDash has not been
+> TensorFold v1.4.2 with patches `0002` to `0015` (`0015` is untested; [What the patches are](#what-the-patches-are); the tables below are measurements of earlier builds: the A/B ran on v1.2.7 with `0001` to `0004`, and v1.4.2 has [its own numbers](#on-the-v142-build)); sparkDash has not been
 > re-run on it. What has been
 > measured is an A/B of the two builds with `tools/bench_streams.py` on the same Spark (2026-11-12, defaults, greedy, 256 tokens, median of 3,
 > every stream the same prompt; v1.2.7 here with its default 1,536-row passes):
@@ -250,9 +250,11 @@ LOOP=1 ./start.sh restart                 # 2 passes
 LOOP=1 LOOP_PASSES=1 ./start.sh restart   # same engine path, no extra passes
 ```
 
-What it changes: TensorFold refuses the adapter with this recipe's fp8 KV cache, so `LOOP=1` defaults to `KV_DTYPE=bf16`, `CONTEXT=65536` and
-`PARALLEL=2` (a bf16 cache with the extra attention slots is about a third larger per token; raise them yourself if the memory check allows), and
-`LOOP=1 KV_DTYPE=fp8` stops with an error. Vision, MTP drafts and tool calls work with it.
+What it changes: `LOOP=1` defaults to `CONTEXT=65536` and `PARALLEL=2` (the extra attention slots make the cache about a third larger per token;
+raise them yourself if the memory check allows). Vision, MTP drafts and tool calls work with it on bf16 KV.
+
+**fp8 KV with the loop is untested.** KV stays `fp8` by default, as without the loop: patch `0015` removes the refusal of the pair. It has not been
+built or run on a GPU, so memory use, speed and reply quality are unknown. `KV_DTYPE=bf16` is the setting every number below was measured with.
 
 What it costs, measured on one Spark (v1.4.0, bf16 KV, 2 streams, vision on):
 
@@ -578,6 +580,7 @@ Drafted replies are still checked: a drafted reply matches `"draft": false`.
 | `0012` (retired) | the n-gram file hints on a helper thread: upstream has it as `TF_FLASHNEXT_WARM_ASYNC` since v1.4.0, and `scripts/config.sh` turns it on |
 | `0013` | opt-in: the MoE slots in bf16 (`tf_nvfp4_tile_down_b16`, the MXFP8 shared down's bf16 launches and `fn_hc_writeback_*_b16` halve the bytes the down kernels write and the write-back reads; passes under 256 rows keep fp32 and round on read, so a row's bits do not depend on its pass). About +4% prefill. Changes the numbers: `TF_FLASHNEXT_MOE_B16=1` turns it on, default `0` |
 | `0014` | the port to v1.4.1's shape-generic Flash Next engine (`NS(S)` namespaces): the fp8 cache, two-stage head and the other patches' own files bound to the Flash Next shape, and v1.4.2's DFlash2 hooks next to the fp8 and loop sizes |
+| `0015` | untested: `--kv-cache fp8` with `--loop-adapter` (drops `0003`'s refusal and sizes the adapter's extra cache slots and kept states in the engine's format) |
 
 The v1.1.4 build carried seventeen patches. v1.2.7 has most of the rest itself, and the recipe sets its switches for them in `scripts/config.sh`:
 
