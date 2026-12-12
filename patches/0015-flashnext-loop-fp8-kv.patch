@@ -1,0 +1,66 @@
+flashnext: --kv-cache fp8 with --loop-adapter (NOT YET QUALIFIED on a GPU)
+
+0003 refused --kv-cache fp8 with --loop-passes >= 2 (Fp8KvWithLoopAdapter). The sequence's extra attention slots are already
+allocated, written, read and snapshotted in the engine's --kv-cache format, so this drops the refusal and sizes the extra
+slots and the loop engine's kept states in that format instead of bf16.
+
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 494cc7d1..15ab4722 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -71,8 +71,6 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             errdefer if (carveout) |c| carve.close(gpa, c);
+             // --kv-cache fp8 (cuda_kv.zig) is written and read by our own glue on one rank, on contiguous caches, and the learner's passes keep bf16
+             if (o.kv8 and (o.tp != 1 or captured != null or o.slide or page_tokens > 0)) return error.Fp8KvUnsupported;
+-            // the adapter's extra passes keep bf16 slots (cuda_loop.zig streamBytes sizes them so): fp8 with them is not qualified
+-            if (o.kv8 and o.loop_adapter != null and o.loop_passes > 1) return error.Fp8KvWithLoopAdapter;
+             const driver: *cuda.Driver = @constCast(ctx.d);
+             const own = try gpa.create(Cuda);
+             errdefer gpa.destroy(own);
+@@ -171,7 +169,7 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+             if (o.slide) own.lay = try @import("cuda_slide.zig").NS(S).layoutOf(gpa, io, dir);
+             const kv = own.engine.kv;
+             const own_seq_bytes = if (kv == .fp8) prompt.seqBytesFor(kv, window, own.engine.heads) else try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").NS(S).pageTest(), own.engine.heads);
+-            var stream_bytes = own_seq_bytes + @import("cuda_loop.zig").NS(S).streamBytes(own.engine.loop, window, own.engine.heads);
++            var stream_bytes = own_seq_bytes + @import("cuda_loop.zig").NS(S).streamBytes(own.engine.loop, kv, window, own.engine.heads);
+             if (own.dflash != null) {
+                 stream_bytes += mtp.Draft.verifyOnlyBytes(own.engine.heads) + dflash2.laneBytes(own.engine.chunk);
+             } else if (own.head) |h| {
+diff --git a/zig/src/families/flashnext/cuda_lanes_snap.zig b/zig/src/families/flashnext/cuda_lanes_snap.zig
+index 13c29f3d..de05c4d7 100644
+--- a/zig/src/families/flashnext/cuda_lanes_snap.zig
++++ b/zig/src/families/flashnext/cuda_lanes_snap.zig
+@@ -80,11 +80,9 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+                 pub fn bytes(ptr: *anyopaque, at: u32) u64 {
+                     const self = of(ptr);
+                     if (self.kv.share) return share.bytes(self);
+-                    // --kv-cache fp8 with --loop-adapter is refused at load, so a loop engine's states are bf16 (bytesOf)
+-                    const base = if (self.engine.loop != null)
+-                        snap.bytesOf(at, self.head != null, self.engine.heads, @import("cuda_loop_state.zig").slotsOf(self.engine.loop))
+-                    else // a state is sized by the larger head cache a stream may hold (bf16, cuda_mtp_draft.zig headFormat)
+-                        snap.bytesKv(at, self.engine.heads, self.engine.kv, if (self.head != null) .bf16 else null);
++                    // a state is sized by the larger head cache a stream may hold (bf16, cuda_mtp_draft.zig headFormat); the
++                    // --loop-adapter's extra slots are in the engine's format (none without it)
++                    const base = snap.bytesKvOf(at, self.engine.heads, self.engine.kv, if (self.head != null) .bf16 else null, @import("cuda_loop_state.zig").slotsOf(self.engine.loop));
+                     return base + if (self.dflash != null) dflash2.ringBytes() else 0;
+                 }
+ 
+diff --git a/zig/src/families/flashnext/cuda_loop.zig b/zig/src/families/flashnext/cuda_loop.zig
+index 8d0578b0..607fa308 100644
+--- a/zig/src/families/flashnext/cuda_loop.zig
++++ b/zig/src/families/flashnext/cuda_loop.zig
+@@ -215,10 +215,12 @@ pub fn NS(comptime S: flashnext_geom.Shape) type {
+         }
+ 
+         /// Extra device bytes each stream holds with the adapter: extra passes DeltaNet states and caches.
+-        pub fn streamBytes(l: ?*const Loop, cap: usize, h: anytype) usize {
++        pub fn streamBytes(l: ?*const Loop, kv: @import("cuda_kv.zig").Kv, cap: usize, h: anytype) usize {
+             const x = l orelse return 0;
+             const sizes = @import("cuda_seq_bytes.zig").NS(S);
+-            const att = 2 * sizes.kvBytes(cap, h) + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
++            // the extra slots' keys and values are in the engine's format, as the model's own (cuda_prompt.zig newSeq)
++            const kvb = if (kv == .fp8) cap * kv.kvRow() else 2 * sizes.kvBytes(cap, h);
++            const att = kvb + sizes.indexBytes(cap) + sizes.pooledBytes(cap);
+             return x.slots.linear * (sizes.convBytes(h) + sizes.stateBytes(h)) + x.slots.attn * att;
+         }
+ 

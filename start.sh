@@ -17,8 +17,8 @@
 #   vision   VISION (0|1), VISION_URLS (0|1, public https media), PDF (0|1, PDF document parts through the engine's PDFium),
 #            VIDEO (0|1, video parts; puts the image's libtfvideo.so, FFmpeg 9.0.2, on the loader's path)
 #   ablit    ABLIT=1 serves NVIDIA's FP4 with the Keys house-qsa abliteration overlay (gated; needs an HF token); 0 is stock (default)
-#   loop     LOOP (0|1, opt-in looped adapter: layers 16-31 repeat LOOP_PASSES times, 2 by default; with LOOP=1 the defaults become bf16 KV,
-#            CONTEXT=65536, PARALLEL=2, and fp8 KV is refused)
+#   loop     LOOP (0|1, opt-in looped adapter: layers 16-31 repeat LOOP_PASSES times, 2 by default; with LOOP=1 the defaults become
+#            CONTEXT=65536 and PARALLEL=2; fp8 KV stays the default, not yet qualified with the loop, KV_DTYPE=bf16 is the tested setting)
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, GHCR_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), PULL, FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
 #   engine   every TENSORFOLD_* and TF_FLASHNEXT_* variable goes into the container
@@ -46,7 +46,7 @@ for v in THINKING DRAFTS VISION VISION_URLS PDF VIDEO; do [[ "${!v}" =~ ^[01]$ ]
 (( CONTEXT <= 262144 )) || die "CONTEXT=$CONTEXT is past 262,144: TensorFold 1.4.2's Flash Next engine has no YaRN extension"
 if [[ "$LOOP" == 1 ]]; then
   [[ "$LOOP_PASSES" =~ ^[1-8]$ ]] || die "LOOP_PASSES is 1 to 8 (the adapter was trained for 4, its card recommends 2), not $LOOP_PASSES"
-  [[ "$KV_DTYPE" == bf16 ]] || die "LOOP=1 needs KV_DTYPE=bf16: TensorFold's loop adapter does not take this recipe's fp8 KV cache (patch 0003 refuses the pair)"
+  [[ "$KV_DTYPE" != fp8 ]] || warn "LOOP=1 with fp8 KV (patch 0015) has not been tested on a GPU; KV_DTYPE=bf16 is the tested setting"
 fi
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 

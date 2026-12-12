@@ -5,6 +5,10 @@ Newest first. This recipe serves one DGX Spark. The image is `tensorfold-qwen38:
 
 ## Unreleased
 
+**Patch 0015: fp8 KV with the loop adapter (untested).**
+`--kv-cache fp8` is no longer refused with `--loop-passes >= 2`, and `LOOP=1` now defaults to fp8 KV like the stock setup. The adapter's extra
+cache slots and kept states are sized in the engine's format instead of bf16. Not yet built or run on a GPU; `KV_DTYPE=bf16` is the tested setting.
+
 **2026-12-11: TensorFold v1.4.2, and the opt-in loop adapter (`LOOP=1`).**
 The pin moves from v1.2.7 to v1.4.2 (`4781e283`). The patches were rebased one release at a time: `0001` (vision FP4 tower) was retired at v1.3.4,
 `0012` (async PLE hints) at v1.4.0 (upstream's `TF_FLASHNEXT_WARM_ASYNC`), `0005` (video) at v1.4.1 (upstream #6590). v1.4.1 made the Flash Next engine
